@@ -50,6 +50,8 @@ struct App {
     namespace: String,
     oidc: Option<Oidc>,
     lab_token: Option<Secret<String>>,
+    demo_invite: Option<Secret<String>>,
+    demo_max_turns: u32,
     speech: Option<Arc<speech::Speech>>,
     limiter: limit::RateLimiter,
     logins: claim::Logins,
@@ -113,7 +115,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/claim", get(claim::claim))
         .route("/login", post(claim::login))
         .route("/auth/callback", get(claim::callback));
-    if app.lab_token.is_some() {
+    if app.lab_token.is_some() || app.demo_invite.is_some() {
         limited = limited.merge(lab::routes(&app));
     }
     let limited = limited

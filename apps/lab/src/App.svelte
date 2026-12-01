@@ -56,8 +56,18 @@
   const rivet = new PipRivetSession();
 
   let loggedIn = $state(false);
+  let demoEnabled = $state(false);
+  let demoMode = $state(false);
+  let demoTurnsRemaining = $state<number | null>(null);
+  let inviteParam = $state("");
+  let inviteInput = $state("");
+  let startingDemo = $state(false);
+  let showOperatorForm = $state(false);
   let operatorToken = $state("");
   let csrf = $state("");
+
+  const DEMO_KICKOFF_PROMPT =
+    "Hey Pip! A friend just woke you up to try out your live 3D simulator. Greet them warmly in 1-2 short, fun, punchy sentences, introduce yourself as Pip, and ask what they want to chat about or see you do (like a dance or a funny expression)!";
   let connectionLabel = $state("Disconnected");
   let modelLabel = $state("");
   let speechModel = $state<string | null>(null);
@@ -83,9 +93,22 @@
   let claimUrl = $state("");
   let claimQrSrc = $state("");
 
+  interface SyncEventRow {
+    seq: number;
+    kind: string;
+    via: "WS" | "REPLAY";
+    detail: string;
+    at: string;
+  }
+
   const turnsMap = new Map<string, Turn>();
   let turnsList = $state<Turn[]>([]);
   let cursor = 0;
+  let liveSeq = $state(0);
+  let lastSyncEvent = $state("Waiting for actor events…");
+  let syncPulse = $state(false);
+  let syncPulseTimer: ReturnType<typeof setTimeout> | null = null;
+  let syncFeed = $state<SyncEventRow[]>([]);
   let active = $state<string | null>(null);
   let oldest = $state("");
   let polling = false;
@@ -173,6 +196,8 @@
       } catch {}
     }
     loggedIn = false;
+    demoMode = false;
+    demoTurnsRemaining = null;
     csrf = "";
     bot = null;
     owned = false;
@@ -226,6 +251,34 @@
       );
     }
 
+    const stamp = new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    const detail =
+      e.kind === "face.express"
+        ? `${String(e.payload?.emotion || "")}${e.payload?.gesture ? " + " + String(e.payload.gesture) : ""}`
+        : e.kind.startsWith("tool.")
+          ? String(e.payload?.name || "")
+          : e.kind === "speech.ready"
+            ? `chunk #${String(e.payload?.index ?? 0)}`
+            : e.kind === "text.delta"
+              ? `+${String(e.payload?.text || "").length} chars`
+              : e.turn_id.slice(0, 8);
+    if (isLive || e.sequence > cursor) {
+      lastSyncEvent = `${isLive ? "⚡ WS" : "↻ Replay"} · ${e.kind}${detail ? " (" + detail + ")" : ""}`;
+      syncPulse = true;
+      if (syncPulseTimer) clearTimeout(syncPulseTimer);
+      syncPulseTimer = setTimeout(() => (syncPulse = false), 420);
+      if (e.kind !== "text.delta") {
+        syncFeed = [
+          { seq: e.sequence, kind: e.kind, via: isLive ? "WS" : "REPLAY", detail, at: stamp },
+          ...syncFeed,
+        ].slice(0, 12);
+      }
+    }
+
     if (e.sequence <= cursor) return;
 
     const t: Turn = turnsMap.get(e.turn_id) || {
@@ -266,6 +319,7 @@
     }
     turnsMap.set(t.id, t);
     cursor = e.sequence;
+    liveSeq = e.sequence;
     while (turnsMap.size > 200) {
       const firstKey = [...turnsMap.keys()].sort()[0];
       if (firstKey) turnsMap.delete(firstKey);
@@ -277,6 +331,7 @@
     turnsMap.clear();
     for (const t of snap.turns as Turn[]) turnsMap.set(t.id, t);
     cursor = snap.last_sequence || 0;
+    liveSeq = cursor;
     oldest = snap.turns.at(-1)?.id || "";
     for (const t of snap.turns as Turn[]) {
       if (t.speech_ready) getVoice()?.complete(t.id);
@@ -340,6 +395,10 @@
   async function refreshState(): Promise<void> {
     const s = await api("/lab/api/state");
     csrf = s.csrf;
+    demoMode = Boolean(s.demo);
+    demoTurnsRemaining =
+      typeof s.demo_turns_remaining === "number" ? s.demo_turns_remaining : null;
+    if (demoMode) deckTab = "face";
     loggedIn = true;
     await tick();
     bindVoiceBridge();
@@ -456,6 +515,51 @@
       addActivity("Operator authenticated");
     } catch (err) {
       showNotice(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function startDemoSession(code: string, withVoice = true): Promise<void> {
+    const clean = code.trim();
+    if (!clean || startingDemo) return;
+    startingDemo = true;
+    // Unlock Web Audio synchronously inside the user's click gesture so Pip's
+    // instant spoken greeting plays automatically in Dia, Chrome, and Safari!
+    if (withVoice) {
+      getVoice()?.prepare?.().catch(() => {});
+    }
+    try {
+      await api("/lab/api/demo", { invite: clean });
+      inviteParam = "";
+      inviteInput = "";
+      if (window.location.search.includes("invite=")) {
+        window.history.replaceState({}, "", "/lab");
+      }
+      await refreshState();
+      await tick();
+      if (withVoice && speechModel) {
+        const cb = document.getElementById("voice-enabled") as HTMLInputElement | null;
+        if (cb && !cb.disabled && !cb.checked) {
+          cb.checked = true;
+          cb.dispatchEvent(new Event("change"));
+        }
+      }
+      pip.setAsleep(false);
+      pip.applyCue({ emotion: "happy", intensity: 0.95, gesture: "ear_wiggle" });
+      addActivity("Virtual Pip demo session started");
+      // Kick off an immediate spoken greeting when this isolated Pip has no history yet!
+      if (turnsMap.size === 0 && !active) {
+        await submitMessage(DEMO_KICKOFF_PROMPT, false);
+      }
+    } catch (err) {
+      showNotice(
+        (err as { status?: number })?.status === 401
+          ? "That invite code didn’t match. Double-check the link from Brittian."
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      );
+    } finally {
+      startingDemo = false;
     }
   }
 
@@ -799,6 +903,20 @@
   let stateTimer: ReturnType<typeof setInterval> | null = null;
 
   onMount(() => {
+    const params = new URLSearchParams(window.location.search);
+    const inv = (params.get("invite") || "").trim();
+    if (inv) {
+      inviteParam = inv;
+      inviteInput = inv;
+    }
+    fetch("/lab/api/info", { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && typeof d.demo_enabled === "boolean") {
+          demoEnabled = d.demo_enabled;
+        }
+      })
+      .catch(() => {});
     refreshState().catch(() => {});
     fastTimer = setInterval(() => {
       if (active) poll();
@@ -834,6 +952,11 @@
     <span class="tag">VIRTUAL PIP · SVELTE + THRELTE</span>
   </a>
   <div class="header-right">
+    {#if demoMode}
+      <span class="demo-badge">
+        Interactive Demo{demoTurnsRemaining !== null ? ` · ${demoTurnsRemaining} left` : ""}
+      </span>
+    {/if}
     {#if bot}
       <span
         class="rt-badge"
@@ -857,46 +980,125 @@
 </header>
 
 <main>
-  <section id="login-panel" class="welcome" hidden={loggedIn}>
-    <p class="eyebrow">REAL-TIME 3D VIRTUAL ROBOT</p>
-    <h1>Meet Virtual Pip —<br />right in your browser.</h1>
-    <p class="intro">
-      Connect a virtual Pip backed by real Rivet actors via
-      <code>@rivetkit/svelte</code> and rendered in 3D with Threlte. Control its
-      3-joint neck, animated LCD eyes, articulated orange ears, 12-LED chest
-      ring, wake-word mic, and camera vision in real time.
-    </p>
-    <form id="login-form" onsubmit={handleLogin}>
-      <label for="operator-token">Operator access token</label>
-      <div class="inline">
-        <input
-          id="operator-token"
-          type="password"
-          required
-          minlength="32"
-          autocomplete="off"
-          placeholder="BUDDY_LAB_TOKEN"
-          bind:value={operatorToken}
-        />
-        <button type="submit">Open virtual Pip →</button>
+  <section id="login-panel" class="welcome" class:welcome-hero={Boolean(inviteParam)} hidden={loggedIn}>
+    {#if inviteParam}
+      <div class="demo-splash">
+        <div class="demo-splash-stage">
+          {#if !loggedIn}
+            <PipCanvas {pip} />
+          {/if}
+        </div>
+        <div class="demo-splash-copy">
+          <p class="eyebrow">REAL-TIME 3D DESK ROBOT</p>
+          <h1>Meet Pip.</h1>
+          <p class="intro">
+            You’ve been invited to your own live, interactive 3D Virtual Pip.
+            Talk with your mic, hear Pip talk back, move its 3-axis neck &amp;
+            orange ears, trigger dances, and test camera tracking — all in real time.
+          </p>
+          <div class="demo-splash-actions">
+            <button
+              id="wake-demo-btn"
+              type="button"
+              class="wake-cta"
+              disabled={startingDemo}
+              onclick={() => startDemoSession(inviteParam, true)}
+            >
+              {startingDemo ? "Waking Pip up…" : "⚡ Tap to wake Pip (with voice) →"}
+            </button>
+            <button
+              type="button"
+              class="quiet"
+              disabled={startingDemo}
+              onclick={() => startDemoSession(inviteParam, false)}
+            >
+              Start quietly (text only)
+            </button>
+          </div>
+          <p class="hint">
+            One tap unlocks browser audio so Pip can greet you out loud immediately.
+          </p>
+        </div>
       </div>
-    </form>
-    <p class="hint">
-      The lab is an operator tool. Device private keys stay in this browser’s
-      memory. No cloud credentials are entered here.
-    </p>
+    {:else}
+      <p class="eyebrow">REAL-TIME 3D VIRTUAL ROBOT</p>
+      <h1>Meet Virtual Pip —<br />right in your browser.</h1>
+      <p class="intro">
+        Connect a virtual Pip backed by real Rivet actors via
+        <code>@rivetkit/svelte</code> and rendered in 3D with Threlte. Control its
+        3-joint neck, animated LCD eyes, articulated orange ears, 12-LED chest
+        ring, mic, and camera vision in real time.
+      </p>
+      {#if demoEnabled}
+        <form
+          id="demo-invite-form"
+          class="demo-invite-card"
+          onsubmit={(e) => {
+            e.preventDefault();
+            startDemoSession(inviteInput, true);
+          }}
+        >
+          <label for="demo-invite-input">Friend invite code (instant 3D demo)</label>
+          <div class="inline">
+            <input
+              id="demo-invite-input"
+              type="text"
+              autocomplete="off"
+              placeholder="Enter invite code…"
+              bind:value={inviteInput}
+            />
+            <button type="submit" disabled={startingDemo || !inviteInput.trim()}>
+              {startingDemo ? "Waking Pip…" : "⚡ Wake up Pip →"}
+            </button>
+          </div>
+        </form>
+      {/if}
+    {/if}
+
+    <div class="operator-login-wrap" hidden={Boolean(inviteParam) && !showOperatorForm}>
+      <form id="login-form" onsubmit={handleLogin}>
+        <label for="operator-token">Operator access token</label>
+        <div class="inline">
+          <input
+            id="operator-token"
+            type="password"
+            required
+            minlength="32"
+            autocomplete="off"
+            placeholder="BUDDY_LAB_TOKEN"
+            bind:value={operatorToken}
+          />
+          <button type="submit">Open operator lab →</button>
+        </div>
+      </form>
+      <p class="hint">
+        The lab is an operator tool. Device private keys stay in this browser’s
+        memory. No cloud credentials are entered here.
+      </p>
+    </div>
+    {#if inviteParam && !showOperatorForm}
+      <button
+        type="button"
+        class="quiet operator-toggle-link"
+        onclick={() => (showOperatorForm = true)}
+      >
+        Operator sign-in
+      </button>
+    {/if}
   </section>
 
   <section id="workspace" hidden={!loggedIn}>
-    <div class="title-row">
+    <div class="title-row" class:demo-title-row={demoMode}>
       <div>
-        <p class="eyebrow">VIRTUAL PIP · FULL HARDWARE SIMULATOR</p>
-        <h1>Real-time interactive desk robot.</h1>
+        <p class="eyebrow">
+          {demoMode ? "VIRTUAL PIP · LIVE INTERACTIVE 3D ROBOT" : "VIRTUAL PIP · FULL HARDWARE SIMULATOR"}
+        </p>
+        <h1>{demoMode ? "Talk to Pip & control every joint live." : "Real-time interactive desk robot."}</h1>
       </div>
-      <span id="model" class="model">{modelLabel}</span>
+      <span id="model" class="model" hidden={demoMode}>{modelLabel}</span>
     </div>
 
-    <div class="layout">
+    <div class="layout" class:demo-layout={demoMode}>
       <!-- Left Column: Threlte 3D Virtual Pip Stage + Hardware Simulator Deck -->
       <section class="pip-column">
         <div class="panel pip-stage-panel">
@@ -958,6 +1160,37 @@
             </div>
           </div>
 
+          {#if bot}
+            <div class="sync-strip" class:sync-pulse={syncPulse}>
+              <div class="sync-strip-top">
+                <span class="sync-dot" class:live={rivet.isConnected}></span>
+                <span class="sync-label">
+                  <strong>Rivet Actor Sync</strong> ·
+                  <code>{bot.slice(0, 14)}</code> ·
+                  seq <strong>#{liveSeq}</strong> ·
+                  <strong>{memories.length}</strong> {memories.length === 1 ? "memory" : "memories"}
+                </span>
+                <span class="sync-latest">{lastSyncEvent}</span>
+              </div>
+              {#if syncFeed.length > 0}
+                <details class="sync-details">
+                  <summary>Live server → client sync stream ({syncFeed.length})</summary>
+                  <ul class="sync-feed-list">
+                    {#each syncFeed as row, idx (idx)}
+                      <li>
+                        <span class="sync-via" class:ws={row.via === "WS"}>{row.via}</span>
+                        <code>#{row.seq}</code>
+                        <strong>{row.kind}</strong>
+                        <span class="hint">{row.detail}</span>
+                        <span class="sync-time">{row.at}</span>
+                      </li>
+                    {/each}
+                  </ul>
+                </details>
+              {/if}
+            </div>
+          {/if}
+
           <HardwareDeck
             {pip}
             botId={bot}
@@ -969,6 +1202,7 @@
             {claimQrSrc}
             {claimCode}
             {owned}
+            {demoMode}
             bind:activeTab={deckTab}
             onIdentityFile={handleIdentityFile}
             onEnroll={handleEnroll}
@@ -1034,8 +1268,8 @@
               {#each turnsList as t (t.id)}
                 {#if t.text}
                   <article class="bubble user">
-                    <span class="who">You</span>
-                    <span>{t.text}</span>
+                    <span class="who">{t.text === DEMO_KICKOFF_PROMPT ? "Session" : "You"}</span>
+                    <span>{t.text === DEMO_KICKOFF_PROMPT ? "Woke up Pip ✨" : t.text}</span>
                   </article>
                 {/if}
                 <article class="bubble assistant">
@@ -1150,7 +1384,7 @@
           </form>
         </section>
 
-        <section class="panel prompt-panel">
+        <section class="panel prompt-panel" hidden={demoMode}>
           <div class="panel-heading">
             <div>
               <h2>Current robot prompt</h2>
@@ -1209,73 +1443,75 @@
       </div>
 
       <!-- Right Column: Voice Output, Memory & Activity Inspector -->
-      <aside class="inspector">
+      <aside class="inspector" class:demo-inspector={demoMode}>
         <section class="panel voice-panel">
           <div class="panel-heading">
             <h2>Robot voice</h2>
             <span class="live-dot"></span>
           </div>
           <div class="voice-controls">
-            <p id="speech-model" class="hint">Loading speech settings…</p>
-            <p id="saved-voice" class="hint">{savedVoiceText}</p>
-            <details>
-              <summary>Delivery direction</summary>
-              <p id="voice-direction" class="hint">{voiceDirection}</p>
-            </details>
-            <select
-              id="voice-choice"
-              aria-label="Voice choice"
-              bind:value={selectedVoice}
-            >
-              {#each voiceChoices as choice (choice.key)}
-                <option value={choice.key}>{choice.name}</option>
-              {/each}
-            </select>
-            <button
-              id="request-voice"
-              class="quiet"
-              onclick={handleRequestVoice}
-            >
-              Ask Buddy to use this voice
-            </button>
-            <details>
-              <summary>Voice synthesis settings</summary>
-              <pre id="voice-settings">{voiceSettingsJson}</pre>
-            </details>
-            <select
-              id="persona-choice"
-              aria-label="Saved persona"
-              bind:value={selectedPersona}
-              onchange={() =>
-                loadPersonaVersions(selectedPersona).catch((e) =>
-                  showNotice(e.message),
-                )}
-            >
-              {#each personas as profile (profile.name)}
-                <option value={profile.name}>
-                  {profile.name} · v{profile.latest_version}
-                </option>
-              {/each}
-            </select>
-            <select
-              id="persona-saved-version"
-              aria-label="Saved persona version"
-              bind:value={selectedPersonaVersion}
-            >
-              {#each personaVersionsList as v (v.version)}
-                <option value={String(v.version)}>
-                  Version {v.version} · {v.reason}
-                </option>
-              {/each}
-            </select>
-            <button
-              id="request-persona"
-              class="quiet"
-              onclick={handleRequestPersona}
-            >
-              Ask Buddy to switch persona
-            </button>
-            <p id="robot-context" class="hint">{robotContextText}</p>
+            <div hidden={demoMode}>
+              <p id="speech-model" class="hint">Loading speech settings…</p>
+              <p id="saved-voice" class="hint">{savedVoiceText}</p>
+              <details>
+                <summary>Delivery direction</summary>
+                <p id="voice-direction" class="hint">{voiceDirection}</p>
+              </details>
+              <select
+                id="voice-choice"
+                aria-label="Voice choice"
+                bind:value={selectedVoice}
+              >
+                {#each voiceChoices as choice (choice.key)}
+                  <option value={choice.key}>{choice.name}</option>
+                {/each}
+              </select>
+              <button
+                id="request-voice"
+                class="quiet"
+                onclick={handleRequestVoice}
+              >
+                Ask Buddy to use this voice
+              </button>
+              <details>
+                <summary>Voice synthesis settings</summary>
+                <pre id="voice-settings">{voiceSettingsJson}</pre>
+              </details>
+              <select
+                id="persona-choice"
+                aria-label="Saved persona"
+                bind:value={selectedPersona}
+                onchange={() =>
+                  loadPersonaVersions(selectedPersona).catch((e) =>
+                    showNotice(e.message),
+                  )}
+              >
+                {#each personas as profile (profile.name)}
+                  <option value={profile.name}>
+                    {profile.name} · v{profile.latest_version}
+                  </option>
+                {/each}
+              </select>
+              <select
+                id="persona-saved-version"
+                aria-label="Saved persona version"
+                bind:value={selectedPersonaVersion}
+              >
+                {#each personaVersionsList as v (v.version)}
+                  <option value={String(v.version)}>
+                    Version {v.version} · {v.reason}
+                  </option>
+                {/each}
+              </select>
+              <button
+                id="request-persona"
+                class="quiet"
+                onclick={handleRequestPersona}
+              >
+                Ask Buddy to switch persona
+              </button>
+              <p id="robot-context" class="hint">{robotContextText}</p>
+            </div>
             <label class="voice-toggle">
               <input id="voice-enabled" type="checkbox" /> Speak new replies
             </label>
@@ -1286,7 +1522,7 @@
               </button>
               <button id="voice-stop" class="quiet">Stop voice</button>
             </div>
-            <dl>
+            <dl hidden={demoMode}>
               <dt>First audio from speech request</dt>
               <dd id="first-audio">—</dd>
               <dt>Playback buffer</dt>
@@ -1309,6 +1545,11 @@
               Refresh
             </button>
           </div>
+          {#if demoMode}
+            <p class="hint sync-memory-note">
+              Durable Rivet Memory actor — tell Pip to remember something, then reload this page to see it stay synced!
+            </p>
+          {/if}
           <div id="memories" class="memory-list">
             {#if memories.length === 0}
               <p class="hint">
@@ -1331,7 +1572,7 @@
           </div>
         </section>
 
-        <section class="panel">
+        <section class="panel" hidden={demoMode}>
           <div class="panel-heading">
             <h2>Activity</h2>
             <button

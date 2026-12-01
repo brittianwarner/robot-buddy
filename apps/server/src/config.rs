@@ -95,9 +95,26 @@ impl App {
                 "BUDDY_LAB_TOKEN must be 32-256 bytes"
             );
         }
+        let demo_invite = non_empty("BUDDY_DEMO_INVITE_CODE").map(Secret::new);
+        if let Some(code) = &demo_invite {
+            ensure!(
+                (6..=128).contains(&code.expose().len()),
+                "BUDDY_DEMO_INVITE_CODE must be 6-128 bytes"
+            );
+        }
+        let demo_max_turns: u32 = match non_empty("BUDDY_DEMO_MAX_TURNS") {
+            Some(v) => v.parse().context("invalid BUDDY_DEMO_MAX_TURNS")?,
+            None => 25,
+        };
+        ensure!(
+            (1..=200).contains(&demo_max_turns),
+            "BUDDY_DEMO_MAX_TURNS must be 1-200"
+        );
         Ok(Self {
             speech: speech::Speech::from_env()?,
             lab_token,
+            demo_invite,
+            demo_max_turns,
             key,
             issuer: auth::verifying_key(&env("DEVICE_ISSUER_PUBLIC_KEY")?)?,
             client: Client::new(

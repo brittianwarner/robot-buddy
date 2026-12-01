@@ -9,11 +9,11 @@ use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{Request, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, header},
     middleware::{Next, from_fn_with_state, map_response},
     response::{
-        IntoResponse, Response,
+        IntoResponse, Redirect, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
@@ -55,6 +55,8 @@ struct LabSession {
     bundle: Option<Bundle>,
     csrf: String,
     expires: i64,
+    demo: bool,
+    demo_turns: u32,
 }
 
 /// Lab sessions, keyed by the digest of their cookie id.
@@ -100,9 +102,51 @@ impl Sessions {
             bundle: None,
             csrf: auth::random(),
             expires: now + SESSION_TTL,
+            demo: false,
+            demo_turns: 0,
         };
         sessions.insert(auth::digest(&id), session.clone());
         (id, session)
+    }
+    /// A new isolated demo session already bound to a freshly provisioned demo bot.
+    fn create_demo(&self, now: i64, bundle: Bundle) -> (String, LabSession) {
+        let mut sessions = self.lock();
+        sessions.retain(|_, s| s.expires > now);
+        while sessions.len() >= MAX_SESSIONS {
+            let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.expires)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            sessions.remove(&oldest);
+        }
+        let id = format!("{}{}", auth::random(), auth::random()).replace('-', "");
+        let session = LabSession {
+            bot: Some(bundle.bot_id.clone()),
+            bundle: Some(bundle),
+            csrf: auth::random(),
+            expires: now + SESSION_TTL,
+            demo: true,
+            demo_turns: 0,
+        };
+        sessions.insert(auth::digest(&id), session.clone());
+        (id, session)
+    }
+    fn consume_demo_turn(&self, id: &str, max_turns: u32) -> bool {
+        let mut sessions = self.lock();
+        let Some(session) = sessions.get_mut(&auth::digest(id)) else {
+            return false;
+        };
+        if !session.demo {
+            return true;
+        }
+        if session.demo_turns >= max_turns {
+            return false;
+        }
+        session.demo_turns += 1;
+        true
     }
     fn get(&self, id: &str, now: i64) -> Option<LabSession> {
         let mut sessions = self.lock();
@@ -137,6 +181,14 @@ struct Current {
 #[derive(Deserialize)]
 struct Login {
     token: String,
+}
+#[derive(Deserialize)]
+struct DemoLogin {
+    invite: String,
+}
+#[derive(Deserialize, Default)]
+struct RootQuery {
+    invite: Option<String>,
 }
 #[derive(Deserialize)]
 struct Action {
@@ -185,12 +237,16 @@ pub fn routes(app: &Arc<App>) -> Router<Arc<App>> {
         .route("/lab/api/wifi-qr", get(wifi_qr))
         .route_layer(from_fn_with_state(app.clone(), guard));
     Router::new()
+        .route("/", get(root_redirect))
+        .route("/demo", get(root_redirect))
         .route("/lab", get(index))
         .route("/lab/app.js", get(js))
         .route("/lab/voice.js", get(voice_js))
         .route("/lab/pip.glb", get(pip_glb))
         .route("/lab/style.css", get(css))
+        .route("/lab/api/info", get(info))
         .route("/lab/api/login", post(login))
+        .route("/lab/api/demo", post(demo_login))
         .merge(api)
         .layer(map_response(move |mut response: Response| {
             let csp = csp.clone();
@@ -285,6 +341,65 @@ async fn pip_glb() -> Response {
 async fn css() -> Response {
     asset(include_str!("lab/style.css"), "text/css; charset=utf-8")
 }
+fn root_redirect_target(invite: Option<&str>) -> String {
+    match invite.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }) {
+        Some(code) => format!("/lab?invite={code}"),
+        None => "/lab".into(),
+    }
+}
+
+async fn root_redirect(Query(q): Query<RootQuery>) -> Redirect {
+    Redirect::temporary(&root_redirect_target(q.invite.as_deref()))
+}
+
+async fn info(State(app): State<Arc<App>>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "demo_enabled": app.demo_invite.is_some(),
+            "operator_enabled": app.lab_token.is_some(),
+        })),
+    )
+}
+
+/// Starts an isolated Virtual Pip demo session using a shareable invite code.
+async fn demo_login(State(app): State<Arc<App>>, headers: HeaderMap, body: Body) -> Web<Response> {
+    origin(&app, &headers)?;
+    let expected = app.demo_invite.as_ref().reject(Kind::NotFound)?;
+    let body: DemoLogin = web::json(&headers, body).await?;
+    require(
+        (6..=128).contains(&body.invite.len())
+            && lab_token_matches(app.key.expose(), expected.expose(), &body.invite),
+        Kind::Unauthorized,
+    )?;
+    let demo_id = auth::random().replace('-', "");
+    let short_id = &demo_id[..demo_id.len().min(12)];
+    let bundle = enroll::provision_demo_bot(&app, short_id)
+        .await
+        .reject(Kind::BadGateway)?;
+    let rivet_payload = rivet_bundle_json(&bundle);
+    let bot_id = bundle.bot_id.clone();
+    let (id, session) = app.lab_sessions.create_demo(auth::now(), bundle);
+    let mut response = Json(json!({
+        "csrf": session.csrf,
+        "bot_id": bot_id,
+        "demo": true,
+        "demo_turns_remaining": app.demo_max_turns,
+        "rivet": rivet_payload,
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        lab_cookie(&app).set(&id).reject(Kind::Internal)?,
+    );
+    Ok(response)
+}
+
 /// Origin is checked from headers before the token body is read.
 async fn login(State(app): State<Arc<App>>, headers: HeaderMap, body: Body) -> Web<Response> {
     origin(&app, &headers)?;
@@ -358,6 +473,8 @@ async fn state(
         "speech_model": app.speech.as_ref().map(|s| s.model.as_str()),
         "reasoning_effort": std::env::var("AI_REASONING_EFFORT").unwrap_or_default(),
         "expires": s.expires,
+        "demo": s.demo,
+        "demo_turns_remaining": s.demo.then(|| app.demo_max_turns.saturating_sub(s.demo_turns)),
     })))
 }
 async fn enroll_device(
@@ -366,6 +483,7 @@ async fn enroll_device(
     headers: HeaderMap,
     body: Body,
 ) -> Web<Json<Value>> {
+    require(!current.session.demo, Kind::Forbidden)?;
     let request: EnrollmentRequest = web::json(&headers, body).await?;
     let bundle = enroll::enroll_request(&app, request).await?;
     let payload = rivet_bundle_json(&bundle);
@@ -374,11 +492,28 @@ async fn enroll_device(
 }
 async fn action(
     State(app): State<Arc<App>>,
-    Extension(Current { session: s, .. }): Extension<Current>,
+    Extension(Current { id, session: s }): Extension<Current>,
     headers: HeaderMap,
     body: Body,
 ) -> Web<Json<Value>> {
     let body: Action = web::json(&headers, body).await?;
+    if s.demo {
+        require(
+            !matches!(
+                body.command,
+                Command::SetSystemPrompt { .. }
+                    | Command::BeginClaim
+                    | Command::ConfirmClaim { .. }
+            ),
+            Kind::Forbidden,
+        )?;
+        if matches!(body.command, Command::Submit { .. }) {
+            require(
+                app.lab_sessions.consume_demo_turn(&id, app.demo_max_turns),
+                Kind::TooManyRequests,
+            )?;
+        }
+    }
     if !matches!(
         (&*body.target, &body.command),
         (
@@ -620,6 +755,17 @@ async fn voice_js() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_redirect_sanitizes_invite() {
+        assert_eq!(
+            root_redirect_target(Some("heypip-2026")),
+            "/lab?invite=heypip-2026"
+        );
+        assert_eq!(root_redirect_target(Some("bad/../../path")), "/lab");
+        assert_eq!(root_redirect_target(Some("")), "/lab");
+        assert_eq!(root_redirect_target(None), "/lab");
+    }
 
     #[test]
     fn lab_token_rejects_nul_padding() {

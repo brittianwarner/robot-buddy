@@ -18,6 +18,7 @@
     claimQrSrc: string;
     claimCode: string;
     owned: boolean;
+    demoMode?: boolean;
     activeTab?: DeckTab;
     onIdentityFile: (e: Event) => void;
     onEnroll: () => void;
@@ -38,6 +39,7 @@
     claimQrSrc,
     claimCode,
     owned,
+    demoMode = false,
     activeTab = $bindable<DeckTab>("setup"),
     onIdentityFile,
     onEnroll,
@@ -50,7 +52,9 @@
   let prevConnected = false;
   $effect(() => {
     const isConnected = Boolean(botId);
-    if (!isConnected && !prevConnected) {
+    if (demoMode) {
+      if (activeTab === "setup" && !isConnected) activeTab = "face";
+    } else if (!isConnected && !prevConnected) {
       activeTab = "setup";
     } else if (isConnected && !prevConnected && activeTab === "setup") {
       activeTab = "face";
@@ -198,10 +202,10 @@
     type="button"
     class="deck-tab"
     class:active={activeTab === "setup"}
-    class:needs-setup={!botId}
+    class:needs-setup={!botId && !demoMode}
     onclick={() => (activeTab = "setup")}
   >
-    {botId ? "Setup & Bus" : "● Connect Robot"}
+    {demoMode ? "Wi-Fi & Bus" : botId ? "Setup & Bus" : "● Connect Robot"}
   </button>
 </div>
 
@@ -410,6 +414,7 @@
   <!-- Keep Setup controls mounted in DOM (hidden via CSS when inactive) so Playwright tests can always access #identity-file, #enroll, #claim, #confirm, #bot-id, #owner -->
   <div class="deck-pane" hidden={activeTab !== "setup"}>
     <div class="setup-controls">
+      <div hidden={demoMode}>
       <div id="claim-qr" class="claim-qr-box" hidden={!claimQrSrc || owned}>
         <img id="qr" src={claimQrSrc} alt="Owner registration QR code" />
         <a id="claim-link" href={claimUrl} target="_blank" rel="noopener noreferrer">
@@ -447,6 +452,9 @@
         >
           Confirm matching code on robot
         </button>
+      </div>
+      </div>
+      <div class="setup-btn-grid">
         <button
           id="wifi-sim-btn"
           type="button"
@@ -462,7 +470,7 @@
           <p id="wifi-sim-info" class="hint">{pip.wifiInfo}</p>
         </div>
       {/if}
-      <dl class="setup-meta">
+      <dl class="setup-meta" hidden={demoMode}>
         <dt>Bot ID</dt>
         <dd id="bot-id">{botId || "—"}</dd>
         <dt>Ownership</dt>
