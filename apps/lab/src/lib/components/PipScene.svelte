@@ -28,29 +28,33 @@
   let cameraRef = $state.raw<THREE.PerspectiveCamera | undefined>(undefined);
   let controls: OrbitControls | null = null;
 
+  function applyFraming(cam: THREE.PerspectiveCamera, ctrl: OrbitControls): void {
+    if (landing) {
+      cam.position.set(0, 0.22, 0.78);
+      ctrl.target.set(0, 0.135, 0);
+      ctrl.enableRotate = false;
+      ctrl.enableZoom = false;
+    } else {
+      cam.position.set(-0.19, 0.23, 0.65);
+      ctrl.target.set(0, 0.162, 0);
+      ctrl.enableRotate = true;
+      ctrl.enableZoom = true;
+    }
+    ctrl.update();
+  }
+
   $effect(() => {
     const cam = cameraRef;
     if (!cam) return;
     const ctrl = new OrbitControls(cam, renderer.domElement);
-    if (landing) {
-      cam.position.set(0, 0.19, 0.45);
-      ctrl.target.set(0, 0.145, 0);
-      ctrl.enableRotate = false;
-      ctrl.enableZoom = false;
-    } else {
-      cam.position.set(-0.14, 0.195, 0.46);
-      ctrl.target.set(0, 0.155, 0);
-      ctrl.enableRotate = true;
-      ctrl.enableZoom = true;
-    }
     ctrl.enableDamping = true;
     ctrl.dampingFactor = 0.08;
     ctrl.enablePan = false;
-    ctrl.minDistance = 0.30;
-    ctrl.maxDistance = 1.15;
+    ctrl.minDistance = 0.36;
+    ctrl.maxDistance = 1.25;
     ctrl.minPolarAngle = 0.35;
     ctrl.maxPolarAngle = Math.PI * 0.52;
-    ctrl.update();
+    applyFraming(cam, ctrl);
     controls = ctrl;
     return () => {
       ctrl.dispose();
@@ -65,14 +69,7 @@
   $effect(() => {
     const nonce = pip.cameraResetNonce;
     if (nonce > 0 && cameraRef && controls) {
-      if (landing) {
-        cameraRef.position.set(0, 0.19, 0.45);
-        controls.target.set(0, 0.145, 0);
-      } else {
-        cameraRef.position.set(-0.14, 0.195, 0.46);
-        controls.target.set(0, 0.155, 0);
-      }
-      controls.update();
+      applyFraming(cameraRef, controls);
     }
   });
 
@@ -87,8 +84,8 @@
 <T.PerspectiveCamera
   bind:ref={cameraRef}
   makeDefault
-  position={landing ? [0, 0.19, 0.45] : [-0.14, 0.195, 0.46]}
-  fov={30}
+  position={landing ? [0, 0.22, 0.78] : [-0.19, 0.23, 0.65]}
+  fov={32}
   near={0.05}
   far={10}
 />

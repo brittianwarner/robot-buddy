@@ -1200,37 +1200,51 @@ main.landing-main {
   border: 1px solid rgba(232, 90, 28, 0.32);
 }
 .layout.demo-layout {
-  grid-template-columns: minmax(0, 1.32fr) minmax(340px, 0.92fr);
-  gap: 20px;
+  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.92fr);
+  grid-template-rows: auto 1fr;
+  gap: 18px 20px;
+}
+.layout.demo-layout .pip-column {
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  min-width: 0;
 }
 .layout.demo-layout .pip-stage-wrap {
-  height: clamp(460px, 60vh, 640px);
+  height: clamp(430px, 56vh, 600px);
 }
 .layout.demo-layout .conversation-column {
+  grid-column: 2;
+  grid-row: 1;
   display: flex;
   flex-direction: column;
   gap: 14px;
   min-width: 0;
 }
 .layout.demo-layout .chat-panel {
-  min-height: 460px;
+  min-height: 400px;
 }
 .layout.demo-layout .demo-inspector {
   grid-column: 2;
+  grid-row: 2;
   display: grid;
   grid-template-columns: 1fr;
   gap: 14px;
+  align-content: start;
   min-width: 0;
 }
-@media (max-width: 1080px) {
+@media (max-width: 1040px) {
   .layout.demo-layout {
     grid-template-columns: 1fr;
+    grid-template-rows: auto;
   }
+  .layout.demo-layout .pip-column,
+  .layout.demo-layout .conversation-column,
   .layout.demo-layout .demo-inspector {
     grid-column: 1;
+    grid-row: auto;
   }
   .layout.demo-layout .pip-stage-wrap {
-    height: clamp(360px, 50vh, 480px);
+    height: clamp(360px, 48vh, 460px);
   }
 }
 
