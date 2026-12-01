@@ -1470,7 +1470,7 @@ export class PipEngine {
 
     // 2. Gaze target
     const hasFreshTrack = Boolean(
-      this.trackTarget && nowMs - this.trackTarget.seenMs < 1800 && !this.asleep,
+      this.trackTarget && nowMs - this.trackTarget.seenMs < 3500 && !this.asleep,
     );
     this.cameraTrackingActive = this.webcamActive || hasFreshTrack;
     let gx = 0,
@@ -1526,8 +1526,8 @@ export class PipEngine {
         roll += Math.sin(tSec * 0.72) * 1.1;
       }
       if (hasFreshTrack && this.trackTarget) {
-        yaw += clamp(this.trackTarget.x * 28, -45, 45);
-        pitch += clamp(-this.trackTarget.y * 14, -15, 15);
+        yaw += clamp(this.trackTarget.x * 34, -48, 48);
+        pitch += clamp(-this.trackTarget.y * 17, -18, 18);
       }
       if (this.speaking) {
         const bob = voiceLvl > 0.02 ? voiceLvl * 7.5 : Math.sin(tSec * 7.0) * 2.8;

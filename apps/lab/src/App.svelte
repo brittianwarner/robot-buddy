@@ -419,11 +419,13 @@
       ownerLabel = owned ? "Registered" : "Device connected · unclaimed";
       claimCode = s.bot.confirm_code || "";
       if (!voiceBusy) {
-        faceStatus = !s.oidc_configured
-          ? "Online · configure OIDC to test owner registration"
-          : owned
-            ? "I'm here."
-            : "Online · ready to register";
+        faceStatus = demoMode
+          ? ""
+          : !s.oidc_configured
+            ? "Configure OIDC to test owner registration"
+            : owned
+              ? ""
+              : "Ready to register";
       }
       if (owned) {
         claimQrSrc = "";
@@ -508,12 +510,25 @@
 
   async function handleLogin(e: SubmitEvent): Promise<void> {
     e.preventDefault();
+    const raw = operatorToken.trim();
+    if (!raw || startingDemo) return;
+    // Short codes go straight to invite demo flow (unlocking audio in this click gesture).
+    if (demoEnabled && raw.length < 32) {
+      await startDemoSession(raw, true);
+      if (loggedIn) operatorToken = "";
+      return;
+    }
     try {
-      await api("/lab/api/login", { token: operatorToken });
+      await api("/lab/api/login", { token: raw });
       operatorToken = "";
       await refreshState();
       addActivity("Operator authenticated");
     } catch (err) {
+      if (demoEnabled && (err as { status?: number })?.status === 401) {
+        await startDemoSession(raw, true);
+        if (loggedIn) operatorToken = "";
+        return;
+      }
       showNotice(err instanceof Error ? err.message : String(err));
     }
   }
@@ -551,9 +566,15 @@
         await submitMessage(DEMO_KICKOFF_PROMPT, false);
       }
     } catch (err) {
+      if ((err as { status?: number })?.status === 401 && inviteParam) {
+        inviteParam = "";
+        if (window.location.search.includes("invite=")) {
+          window.history.replaceState({}, "", "/lab");
+        }
+      }
       showNotice(
         (err as { status?: number })?.status === 401
-          ? "That invite code didn’t match. Double-check the link from Brittian."
+          ? "Invalid invite code or token."
           : err instanceof Error
             ? err.message
             : String(err),
@@ -946,15 +967,15 @@
   });
 </script>
 
-<header>
+<header hidden={!loggedIn}>
   <a class="brand" href="/lab">
-    <span class="bot-icon">◉ ◉</span> Robot Buddy
-    <span class="tag">VIRTUAL PIP · SVELTE + THRELTE</span>
+    <span class="bot-icon">◉ ◉</span> Pip
+    <span class="tag" hidden={demoMode}>VIRTUAL 3D</span>
   </a>
   <div class="header-right">
     {#if demoMode}
       <span class="demo-badge">
-        Interactive Demo{demoTurnsRemaining !== null ? ` · ${demoTurnsRemaining} left` : ""}
+        Live Demo{demoTurnsRemaining !== null ? ` · ${demoTurnsRemaining} left` : ""}
       </span>
     {/if}
     {#if bot}
@@ -972,130 +993,63 @@
             : "Durable Replay"}
       </span>
     {/if}
-    <span id="connection" class="status">{connectionLabel}</span>
+    <span id="connection" class="status" hidden={demoMode}>{connectionLabel}</span>
     <button id="logout" class="quiet" hidden={!loggedIn} onclick={handleLogout}>
       Sign out
     </button>
   </div>
 </header>
 
-<main>
-  <section id="login-panel" class="welcome" class:welcome-hero={Boolean(inviteParam)} hidden={loggedIn}>
-    {#if inviteParam}
-      <div class="demo-splash">
-        <div class="demo-splash-stage">
-          {#if !loggedIn}
-            <PipCanvas {pip} />
-          {/if}
-        </div>
-        <div class="demo-splash-copy">
-          <p class="eyebrow">REAL-TIME 3D DESK ROBOT</p>
-          <h1>Meet Pip.</h1>
-          <p class="intro">
-            You’ve been invited to your own live, interactive 3D Virtual Pip.
-            Talk with your mic, hear Pip talk back, move its 3-axis neck &amp;
-            orange ears, trigger dances, and test camera tracking — all in real time.
-          </p>
-          <div class="demo-splash-actions">
-            <button
-              id="wake-demo-btn"
-              type="button"
-              class="wake-cta"
-              disabled={startingDemo}
-              onclick={() => startDemoSession(inviteParam, true)}
-            >
-              {startingDemo ? "Waking Pip up…" : "⚡ Tap to wake Pip (with voice) →"}
-            </button>
-            <button
-              type="button"
-              class="quiet"
-              disabled={startingDemo}
-              onclick={() => startDemoSession(inviteParam, false)}
-            >
-              Start quietly (text only)
-            </button>
-          </div>
-          <p class="hint">
-            One tap unlocks browser audio so Pip can greet you out loud immediately.
-          </p>
-        </div>
-      </div>
-    {:else}
-      <p class="eyebrow">REAL-TIME 3D VIRTUAL ROBOT</p>
-      <h1>Meet Virtual Pip —<br />right in your browser.</h1>
-      <p class="intro">
-        Connect a virtual Pip backed by real Rivet actors via
-        <code>@rivetkit/svelte</code> and rendered in 3D with Threlte. Control its
-        3-joint neck, animated LCD eyes, articulated orange ears, 12-LED chest
-        ring, mic, and camera vision in real time.
-      </p>
-      {#if demoEnabled}
-        <form
-          id="demo-invite-form"
-          class="demo-invite-card"
-          onsubmit={(e) => {
-            e.preventDefault();
-            startDemoSession(inviteInput, true);
-          }}
-        >
-          <label for="demo-invite-input">Friend invite code (instant 3D demo)</label>
-          <div class="inline">
-            <input
-              id="demo-invite-input"
-              type="text"
-              autocomplete="off"
-              placeholder="Enter invite code…"
-              bind:value={inviteInput}
-            />
-            <button type="submit" disabled={startingDemo || !inviteInput.trim()}>
-              {startingDemo ? "Waking Pip…" : "⚡ Wake up Pip →"}
-            </button>
-          </div>
-        </form>
+<main class:landing-main={!loggedIn}>
+  <section id="login-panel" class="landing-screen" hidden={loggedIn}>
+    <div class="landing-stage">
+      {#if !loggedIn}
+        <PipCanvas {pip} landing={true} />
       {/if}
-    {/if}
+    </div>
 
-    <div class="operator-login-wrap" hidden={Boolean(inviteParam) && !showOperatorForm}>
-      <form id="login-form" onsubmit={handleLogin}>
-        <label for="operator-token">Operator access token</label>
-        <div class="inline">
+    <div class="landing-dock">
+      {#if inviteParam}
+        <button
+          id="wake-demo-btn"
+          type="button"
+          class="landing-wake-btn"
+          disabled={startingDemo}
+          onclick={() => startDemoSession(inviteParam, true)}
+        >
+          {startingDemo ? "Waking Pip…" : "⚡ Wake Pip"}
+        </button>
+      {:else}
+        <form id="login-form" class="landing-pill" onsubmit={handleLogin}>
           <input
             id="operator-token"
             type="password"
             required
-            minlength="32"
             autocomplete="off"
-            placeholder="BUDDY_LAB_TOKEN"
+            aria-label={demoEnabled ? "Invite code or access token" : "Access token"}
+            placeholder={demoEnabled ? "Invite code or token" : "Access token"}
             bind:value={operatorToken}
           />
-          <button type="submit">Open operator lab →</button>
-        </div>
-      </form>
-      <p class="hint">
-        The lab is an operator tool. Device private keys stay in this browser’s
-        memory. No cloud credentials are entered here.
-      </p>
+          <button
+            type="submit"
+            class="landing-submit"
+            disabled={startingDemo}
+            aria-label="Unlock Pip"
+          >
+            {startingDemo ? "…" : "→"}
+          </button>
+        </form>
+      {/if}
     </div>
-    {#if inviteParam && !showOperatorForm}
-      <button
-        type="button"
-        class="quiet operator-toggle-link"
-        onclick={() => (showOperatorForm = true)}
-      >
-        Operator sign-in
-      </button>
-    {/if}
   </section>
 
   <section id="workspace" hidden={!loggedIn}>
-    <div class="title-row" class:demo-title-row={demoMode}>
+    <div class="title-row" hidden={demoMode}>
       <div>
-        <p class="eyebrow">
-          {demoMode ? "VIRTUAL PIP · LIVE INTERACTIVE 3D ROBOT" : "VIRTUAL PIP · FULL HARDWARE SIMULATOR"}
-        </p>
-        <h1>{demoMode ? "Talk to Pip & control every joint live." : "Real-time interactive desk robot."}</h1>
+        <p class="eyebrow">PIP · HARDWARE SIMULATOR</p>
+        <h1>Real-time interactive desk robot.</h1>
       </div>
-      <span id="model" class="model" hidden={demoMode}>{modelLabel}</span>
+      <span id="model" class="model">{modelLabel}</span>
     </div>
 
     <div class="layout" class:demo-layout={demoMode}>
@@ -1154,9 +1108,14 @@
               <span>R <strong id="hud-roll">{pip.hudRoll}°</strong></span>
               <span>Ears <strong id="hud-ear">{pip.hudEar}°</strong></span>
             </div>
-            <div class="stage-status-bar">
-              <p id="face-status">{pip.listening || pip.transcribing ? pip.micStatus : faceStatus}</p>
-              <strong id="claim-code">{claimCode}</strong>
+            <div
+              class="stage-status-overlay"
+              hidden={!(pip.listening || pip.transcribing || faceStatus || claimCode)}
+            >
+              <span id="face-status">{pip.listening || pip.transcribing ? pip.micStatus : faceStatus}</span>
+              {#if claimCode}
+                <strong id="claim-code">{claimCode}</strong>
+              {/if}
             </div>
           </div>
 
@@ -1617,7 +1576,7 @@
       value={inspectedPromptText}
     ></textarea>
     <p class="hint">
-      Buddy can rewrite this prompt through its tools. Changes apply when the
+      Pip can rewrite this prompt through its tools. Changes apply when the
       spoken response begins. The last 16 revisions are retained. Authentication
       and audio delivery are enforced separately.
     </p>
@@ -1626,7 +1585,7 @@
   <div id="notice" role="alert" hidden={!noticeMsg}>{noticeMsg}</div>
 </main>
 
-<footer>
-  Robot Buddy · Virtual Pip Simulator
+<footer hidden={!loggedIn}>
+  Pip · Live 3D Simulator
   <span>Rust · Rivet · Rig · Svelte 5 · Threlte · @rivetkit/svelte · Blender</span>
 </footer>

@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "list_personas",
-      "description": "List saved named persona profiles with latest versions. Buddy is the default robot profile. Up to 50 names, 16 retained versions each.",
+      "description": "List saved named persona profiles with latest versions. Pip is the default robot profile. Up to 50 names, 16 retained versions each.",
       "parameters": {
         "type": "object",
         "properties": {},

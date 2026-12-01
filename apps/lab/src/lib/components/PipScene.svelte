@@ -9,11 +9,12 @@
 
   interface Props {
     pip: PipEngine;
+    landing?: boolean;
     onLoaded?: () => void;
     onError?: () => void;
   }
 
-  let { pip, onLoaded, onError }: Props = $props();
+  let { pip, landing = false, onLoaded, onError }: Props = $props();
 
   const { renderer, scene } = useThrelte();
 
@@ -31,12 +32,22 @@
     const cam = cameraRef;
     if (!cam) return;
     const ctrl = new OrbitControls(cam, renderer.domElement);
-    ctrl.target.set(0, 0.165, 0);
+    if (landing) {
+      cam.position.set(0, 0.19, 0.45);
+      ctrl.target.set(0, 0.145, 0);
+      ctrl.enableRotate = false;
+      ctrl.enableZoom = false;
+    } else {
+      cam.position.set(-0.14, 0.195, 0.46);
+      ctrl.target.set(0, 0.155, 0);
+      ctrl.enableRotate = true;
+      ctrl.enableZoom = true;
+    }
     ctrl.enableDamping = true;
     ctrl.dampingFactor = 0.08;
     ctrl.enablePan = false;
-    ctrl.minDistance = 0.34;
-    ctrl.maxDistance = 1.25;
+    ctrl.minDistance = 0.30;
+    ctrl.maxDistance = 1.15;
     ctrl.minPolarAngle = 0.35;
     ctrl.maxPolarAngle = Math.PI * 0.52;
     ctrl.update();
@@ -54,8 +65,13 @@
   $effect(() => {
     const nonce = pip.cameraResetNonce;
     if (nonce > 0 && cameraRef && controls) {
-      cameraRef.position.set(-0.22, 0.24, 0.62);
-      controls.target.set(0, 0.165, 0);
+      if (landing) {
+        cameraRef.position.set(0, 0.19, 0.45);
+        controls.target.set(0, 0.145, 0);
+      } else {
+        cameraRef.position.set(-0.14, 0.195, 0.46);
+        controls.target.set(0, 0.155, 0);
+      }
       controls.update();
     }
   });
@@ -71,8 +87,8 @@
 <T.PerspectiveCamera
   bind:ref={cameraRef}
   makeDefault
-  position={[-0.22, 0.24, 0.62]}
-  fov={32}
+  position={landing ? [0, 0.19, 0.45] : [-0.14, 0.195, 0.46]}
+  fov={30}
   near={0.05}
   far={10}
 />

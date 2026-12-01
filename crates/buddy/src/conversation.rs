@@ -102,7 +102,7 @@ const SEED_PROMPT_SQL: &str = r"
     VALUES (1, 1, ?, ?)";
 const SEED_PROMPT_VERSION_SQL: &str = r"
     INSERT OR IGNORE INTO prompt_versions(revision, prompt, reason, updated)
-    SELECT revision, prompt, 'Initial Buddy persona', updated
+    SELECT revision, prompt, 'Initial Pip persona', updated
     FROM system_prompt WHERE singleton = 1 AND revision = 1";
 const SEED_VOICE_SQL: &str = r"
     INSERT OR IGNORE INTO voice_settings(singleton, revision, config, updated)
