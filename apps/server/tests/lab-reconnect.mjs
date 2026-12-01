@@ -20,11 +20,16 @@ const commands = {
     return { turn_id: id, duplicate: false };
   },
   get_voice_config: () => ({ revision: 1, name: 'Will', config: { delivery: '' }, choices: [] }),
-  get_context_config: () => ({ revision: 1 }),
+  get_context_config: () => ({ revision: 1, config: { timezone: 'UTC' } }),
   list_personas: () => [],
   get_system_prompt: () => ({ prompt: 'Buddy', revision: 1 }),
 };
-const assets = { '/lab/app.js': 'app.js', '/lab/voice.js': 'voice.js', '/lab/style.css': 'style.css' };
+const assets = {
+  '/lab/app.js': 'app.js',
+  '/lab/voice.js': 'voice.js',
+  '/lab/pip.glb': 'pip.glb',
+  '/lab/style.css': 'style.css',
+};
 const server = Bun.serve({
   port: 0,
   idleTimeout: 60,
@@ -32,6 +37,7 @@ const server = Bun.serve({
     const path = new URL(req.url).pathname;
     if (path === '/lab') return new Response(Bun.file(dir + 'index.html'), { headers: { 'content-type': 'text/html' } });
     if (assets[path]) return new Response(Bun.file(dir + assets[path]));
+    if (path === '/lab/api/events') return new Response(null, { status: 204 });
     if (path === '/lab/api/state')
       return failing
         ? new Response(null, { status: 503 })
@@ -53,23 +59,27 @@ const server = Bun.serve({
   },
 });
 
-const complete = (id, answer) => {
+const complete = (id, text) => {
+  snapshot = snapshot.map((t) => (t.id === id ? { ...t, answer: text, status: 'completed', speech_ready: true } : t));
+  event('turn.started', id, { text: id });
   event('speech.ready', id, { index: 0 });
-  event('turn.completed', id, { text: answer });
-  snapshot = snapshot.map((t) => (t.id === id ? { ...t, status: 'completed', answer, speech_ready: true } : t));
-};
-const until = async (what, check) => {
-  for (let i = 0; i < 200; i++) {
-    if (await check()) return;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error('timed out: ' + what);
+  event('turn.completed', id, { text });
 };
 
 const browser = await chromium.launch({ headless: true });
 try {
   const page = await browser.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
   await page.goto(server.url + 'lab');
+  const until = async (label, check) => {
+    const end = Date.now() + 10000;
+    while (Date.now() < end) {
+      if (await check()) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error('timed out waiting for: ' + label);
+  };
   const connection = () => page.locator('#connection').textContent();
   await until('connected', async () => (await connection()) === 'Connected · durable replay');
   await page.locator('#voice-enabled').check();
@@ -100,6 +110,7 @@ try {
   await page.locator('#voice-replay').click();
   await until('replayed', () => spoken.includes('turn-outage'));
   assert.deepEqual(spoken, ['turn-live', 'turn-outage']);
+  assert.deepEqual(errors, [], 'no page errors expected');
   console.log('PASS: catch-up after reconnect is silent; Replay speaks the missed reply');
 } finally {
   await browser.close();

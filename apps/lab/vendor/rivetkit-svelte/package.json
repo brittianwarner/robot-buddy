@@ -1,0 +1,61 @@
+{
+  "name": "@rivetkit/svelte",
+  "version": "0.1.0",
+  "description": "Svelte 5 runes integration for RivetKit actors",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "svelte": "./src/lib/index.ts",
+  "types": "./src/lib/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/lib/index.ts",
+      "svelte": "./src/lib/index.ts",
+      "default": "./src/lib/index.ts"
+    },
+    "./testing": {
+      "types": "./src/lib/testing/index.ts",
+      "svelte": "./src/lib/testing/index.ts",
+      "default": "./src/lib/testing/index.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "src/lib",
+    "!dist/__bench__",
+    "!dist/__tests__",
+    "!src/lib/__bench__",
+    "!src/lib/__tests__"
+  ],
+  "scripts": {
+    "build": "svelte-package -i src/lib",
+    "check-types": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "vitest run --environment jsdom src/lib/__tests__/*.test.ts",
+    "bench": "vitest bench --run --environment jsdom src/lib/__bench__/*.bench.ts"
+  },
+  "peerDependencies": {
+    "rivetkit": "^2.3.30-layerr.0",
+    "svelte": "^5.57.0"
+  },
+  "dependencies": {
+    "esm-env": "^1.2.2",
+    "fast-deep-equal": "^3.1.3"
+  },
+  "devDependencies": {
+    "@sveltejs/package": "^3.0.1",
+    "jsdom": "^30.1.3",
+    "svelte": "^5.57.2",
+    "svelte-check": "^4.7.7",
+    "typescript": "~6.0.3",
+    "vitest": "^5.0.5"
+  },
+  "keywords": [
+    "rivetkit",
+    "svelte",
+    "svelte5",
+    "runes",
+    "actors",
+    "realtime",
+    "websocket"
+  ]
+}

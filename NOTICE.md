@@ -43,4 +43,7 @@ None of these are bundled in this repository or in the robot binary, except wher
 | SFace `face_recognition_sface_2021dec.onnx` (OpenCV Zoo) | Optional operator-installed recognizer | Apache-2.0 (model directory `LICENSE`) |
 | `rpicam-apps`, `aplay`/`arecord` (alsa-utils), NetworkManager | OS packages called as separate processes | Per distribution package |
 
+| Svelte 5, Threlte 8, Three.js | Bundled into the optional `/lab` virtual Pip UI (`apps/lab` -> `apps/server/src/lab/app.js`) | MIT |
+| `@rivetkit/svelte` | Svelte 5 RivetKit actor runes adapter vendored in `apps/lab/vendor/rivetkit-svelte` | Apache-2.0 |
+
 These notes record facts about provenance and licences. They are not legal advice. For anything you plan to redistribute, confirm the terms with the rights holders.
