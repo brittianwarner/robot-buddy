@@ -3,12 +3,25 @@ export {
   createRivetKit,
   createRivetKitWithClient,
   createClient,
+  PARKED_RECREATE_BASE_MS,
+  PARKED_RECREATE_MAX_MS,
+  PARKED_RESET_STABILITY_MS,
+  FLAP_GUARD_THRESHOLD,
+  MAX_TIMEOUT_CHUNK_MS,
+  MAX_MINT_ATTEMPTS,
+  monotonicNow,
   type RivetKit,
   type ActorState,
   type ReactiveActorHandle,
   type ActorConnStatus,
   type ActorOptions,
+  type KeyedActorOptions,
+  type IdActorOptions,
   type AnyActorRegistry,
+  type RetryMode,
+  type ParkReason,
+  type AccessDeniedPolicy,
+  type DisposeRivetKitOptions,
   type WarmUpActorOptions,
   type PreConnectHandle,
   // Deprecated: renamed to WarmUpActorOptions.
@@ -18,6 +31,9 @@ export {
   type SvelteActorOptions,
 } from "./rivetkit.svelte.js";
 
+// RivetKit 3.0.6 rejects actions on a disposed connection with this error.
+export { ActorConnDisposed } from "rivetkit/client";
+
 // Context helpers
 export { createRivetContext, type RivetContext } from "./context.js";
 
@@ -26,6 +42,7 @@ export {
   createSharedRivetKit,
   withActorParams,
   createReactiveConnection,
+  type SharedRivetKitGetter,
   type ReactiveConnection,
   type ReactiveConnectionSource,
 } from "./shared.svelte.js";
@@ -53,10 +70,15 @@ export {
 // Error utilities
 export {
   isActorError,
+  parseActorError,
+  isAuthForbiddenError,
+  isActorDestroyedError,
+  isAuthTokenError,
   actorErrorCode,
   actorErrorMessage,
   getActionError,
   type ActorErrorLike,
+  type ParsedActorError,
   type ActionErrorInfo,
 } from "./errors.js";
 

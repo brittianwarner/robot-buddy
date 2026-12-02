@@ -3,6 +3,9 @@
  * component tree.
  *
  * Follows the type-safe context pattern established by runed and bits-ui.
+ * Uses Svelte 5.57+'s native 3-tuple `[get, set, has]` from `createContext()`
+ * when available, with an automatic fallback to a marker Symbol for Svelte
+ * 5.55–5.56.
  *
  * @module
  */
@@ -35,12 +38,20 @@ export interface RivetContext<Registry extends AnyActorRegistry> {
 export function createRivetContext<Registry extends AnyActorRegistry>(
   name = "RivetKit",
 ): RivetContext<Registry> {
-  const markerKey = Symbol(name);
-  const [unsafeGetContext, unsafeSetContext] =
-    createContext<RivetKit<Registry>>();
+  const tuple = createContext<RivetKit<Registry>>() as unknown as readonly [
+    () => RivetKit<Registry>,
+    (value: RivetKit<Registry>) => RivetKit<Registry>,
+    (() => boolean)?,
+  ];
+  const unsafeGetContext = tuple[0];
+  const unsafeSetContext = tuple[1];
+  const nativeHasContext =
+    tuple.length >= 3 && typeof tuple[2] === "function" ? tuple[2] : null;
+  const markerKey = nativeHasContext ? null : Symbol(name);
 
   function has(): boolean {
-    return hasContext(markerKey);
+    if (nativeHasContext) return nativeHasContext();
+    return hasContext(markerKey!);
   }
 
   function get(): RivetKit<Registry> {
@@ -54,7 +65,7 @@ export function createRivetContext<Registry extends AnyActorRegistry>(
   }
 
   function set(rivet: RivetKit<Registry>): RivetKit<Registry> {
-    setContext(markerKey, true);
+    if (markerKey !== null) setContext(markerKey, true);
     return unsafeSetContext(rivet);
   }
 

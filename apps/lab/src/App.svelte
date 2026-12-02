@@ -272,8 +272,9 @@
       if (syncPulseTimer) clearTimeout(syncPulseTimer);
       syncPulseTimer = setTimeout(() => (syncPulse = false), 420);
       if (e.kind !== "text.delta") {
+        const via: "WS" | "REPLAY" = isLive ? "WS" : "REPLAY";
         syncFeed = [
-          { seq: e.sequence, kind: e.kind, via: isLive ? "WS" : "REPLAY", detail, at: stamp },
+          { seq: e.sequence, kind: e.kind, via, detail, at: stamp },
           ...syncFeed,
         ].slice(0, 12);
       }

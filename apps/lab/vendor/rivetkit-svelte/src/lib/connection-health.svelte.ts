@@ -168,17 +168,24 @@ export function createConnectionHealth<K extends string>(
     return { status, connected: connectedCount, total, actors, unhealthy };
   });
 
+  // Memoize scalar selectors as individual `$derived`s so error-only updates
+  // that leave aggregate `status`, `connected`, or `total` unchanged do not
+  // re-run downstream effects subscribed only to those scalars (F19).
+  const _status = $derived(_health.status);
+  const _connected = $derived(_health.connected);
+  const _total = $derived(_health.total);
+
   // Return property getters so direct property reads stay reactive. As with
   // other Svelte reactive objects, destructuring snapshots the current values.
   return {
     get status() {
-      return _health.status;
+      return _status;
     },
     get connected() {
-      return _health.connected;
+      return _connected;
     },
     get total() {
-      return _health.total;
+      return _total;
     },
     get actors() {
       return _health.actors;

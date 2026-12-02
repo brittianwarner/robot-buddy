@@ -7,6 +7,7 @@
  * @module
  */
 
+import { BROWSER } from "esm-env";
 import type { AnyActorRegistry } from "./internal/framework-base.js";
 import type {
   ActorConn,
@@ -17,21 +18,42 @@ import type {
 } from "rivetkit/client";
 import {
   createRivetKitWithClient,
+  createSsrRivetKit,
   type RivetKit,
   type SvelteActorOptions,
   type SvelteRivetKitOptions,
 } from "./rivetkit.svelte.js";
 import type { MaybeGetter } from "./internal/types.js";
 import { extract } from "./internal/extract.js";
+import { normalizeActorError } from "./errors.js";
 
-/** Lazily create and reuse a single RivetKit wrapper for a shared client factory. */
+/** Return type of {@link createSharedRivetKit}: callable getter with concurrent-safe `.reset()`. */
+export type SharedRivetKitGetter<Registry extends AnyActorRegistry> = (() => RivetKit<Registry>) & {
+  /**
+   * Synchronously detach the cached wrapper and dispose it asynchronously.
+   * A concurrent call to the getter during teardown creates a fresh wrapper
+   * from `getClient()`. Note that rotating the underlying raw `Client` belongs
+   * to `getClient()`'s owner.
+   */
+  reset(): Promise<void>;
+};
+
+/**
+ * Lazily create and reuse a single RivetKit wrapper for a shared client factory.
+ *
+ * SSR-safe: on the server (`!BROWSER`), never caches and never calls `getClient()`;
+ * returns a fresh inert SSR facade per call.
+ */
 export function createSharedRivetKit<Registry extends AnyActorRegistry>(
   getClient: () => Client<Registry>,
   opts?: SvelteRivetKitOptions<Registry>,
-): () => RivetKit<Registry> {
+): SharedRivetKitGetter<Registry> {
   let rivet: RivetKit<Registry> | undefined;
 
-  return () => {
+  const getter = (): RivetKit<Registry> => {
+    if (!BROWSER) {
+      return createSsrRivetKit<Registry>();
+    }
     if (!rivet) {
       rivet = createRivetKitWithClient<Registry>(
         getClient(),
@@ -40,6 +62,14 @@ export function createSharedRivetKit<Registry extends AnyActorRegistry>(
     }
     return rivet!;
   };
+
+  getter.reset = (): Promise<void> => {
+    const prev = rivet;
+    rivet = undefined;
+    return prev ? prev.dispose() : Promise.resolve();
+  };
+
+  return getter;
 }
 
 /**
@@ -59,14 +89,14 @@ export function withActorParams<
     const resolvedBase = extract(base);
     const resolvedParams = extract(params);
     const mergedParams = {
-      ...(resolvedBase.params ?? {}),
+      ...((resolvedBase.params as Record<string, unknown> | undefined) ?? {}),
       ...(resolvedParams ?? {}),
     };
 
     return {
       ...resolvedBase,
       ...(Object.keys(mergedParams).length > 0 ? { params: mergedParams } : {}),
-    };
+    } as SvelteActorOptions<Registry, ActorName>;
   };
 }
 
@@ -79,7 +109,7 @@ export interface ReactiveConnection {
   readonly connStatus: ActorConnStatus;
   readonly error: Error | null;
   readonly isConnected: boolean;
-  /** Open or return the current socket. */
+  /** Open or return the current socket. Throws during SSR (`!BROWSER`). */
   connect(): ActorConn<AnyActorDefinition>;
   /** Disconnect the socket while retaining event registrations for reconnect. */
   disconnect(): Promise<void>;
@@ -91,7 +121,8 @@ export interface ReactiveConnection {
   onEvent(eventName: string, handler: (...args: unknown[]) => void): () => void;
   /**
    * Returns a promise that resolves to `true` when the connection is
-   * established, or `false` if the timeout elapses first.
+   * established, or `false` if the timeout elapses first (or immediately
+   * during SSR with zero timers).
    *
    * Resolves immediately if already connected.
    *
@@ -105,13 +136,24 @@ export interface ReactiveConnection {
  *
  * This is intended for low-level `handle.connect()` consumers that still want a
  * Svelte-friendly `connStatus` / `error` bridge without adopting `useActor`.
+ *
+ * Imperative methods (`connect`, `disconnect`, `onEvent`, `whenConnected`) read
+ * non-reactive mirrors so calling them inside a Svelte 5 `$effect` never creates
+ * a reactive self-dependency loop.
  */
 export function createReactiveConnection(
   source: ReactiveConnectionSource,
 ): ReactiveConnection {
   let _connection = $state.raw<ActorConn<AnyActorDefinition> | null>(null);
-  let _connStatus = $state<ActorConnStatus>("idle");
+  let _connStatus = $state.raw<ActorConnStatus>("idle");
   let _error = $state.raw<Error | null>(null);
+  // Memoize boolean connectivity so non-connected status churn does not
+  // re-run downstream effects reading only `isConnected` (F19).
+  const _isConnected = $derived(_connStatus === "connected");
+
+  // Non-reactive mirrors so imperative methods never subscribe calling `$effect`s.
+  let connectionValue: ActorConn<AnyActorDefinition> | null = null;
+  let connStatusValue: ActorConnStatus = "idle";
 
   const listeners = new Set<{
     eventName: string;
@@ -133,18 +175,40 @@ export function createReactiveConnection(
   let cleanupError: (() => void) | null = null;
   let disconnectPromise: Promise<void> | null = null;
 
+  function subscribeOnConnection(
+    conn: ActorConn<AnyActorDefinition>,
+    eventName: string,
+    handler: (...args: unknown[]) => void,
+  ): () => void | Promise<unknown> {
+    // Preserve receiver (`conn.on(...)`, not detached function extraction) so
+    // raw `ActorConnRaw` and custom `this`-bound `ReactiveConnectionSource`
+    // implementations work reliably.
+    return (
+      conn as unknown as {
+        on: (
+          e: string,
+          h: (...args: unknown[]) => void,
+        ) => () => void | Promise<unknown>;
+      }
+    ).on(eventName, handler);
+  }
+
   function bindConnection(conn: ActorConn<AnyActorDefinition>): void {
     cleanupStatus?.();
     cleanupError?.();
 
+    connectionValue = conn;
+    connStatusValue = conn.connStatus;
     _connection = conn;
-    _connStatus = conn.connStatus;
+    _connStatus = connStatusValue;
     _error = null;
-    if (_connStatus === "connected") {
+    if (connStatusValue === "connected") {
       cancelPendingConnections(true);
     }
 
     cleanupStatus = conn.onStatusChange((status) => {
+      if (connectionValue !== conn) return;
+      connStatusValue = status;
       _connStatus = status;
       if (status === "connected") {
         _error = null;
@@ -153,37 +217,34 @@ export function createReactiveConnection(
     });
 
     cleanupError = conn.onError((error) => {
-      _error = error instanceof Error ? error : new Error(String(error));
+      if (connectionValue !== conn) return;
+      _error = normalizeActorError(error);
     });
 
     for (const listener of listeners) {
       listener.unsubscribe?.();
-      // `ActorConn<AnyActorDefinition>` erases `on` at the type level (rivetkit
-      // 2.3.13 omits it from the raw class and re-adds it only through the
-      // definition-mapped event map). Runtime `on(event, handler)` is event
-      // subscribe and returns an unsubscribe — cast the connection, not the
-      // property, the same way `subscribe()` below does.
-      const subscribe = (
-        conn as unknown as {
-          on: (
-            eventName: string,
-            handler: (payload: unknown) => void,
-          ) => () => void | Promise<unknown>;
-        }
-      ).on;
-      listener.unsubscribe = subscribe(listener.eventName, listener.handler);
+      listener.unsubscribe = subscribeOnConnection(
+        conn,
+        listener.eventName,
+        listener.handler,
+      );
     }
   }
 
   function connect(): ActorConn<AnyActorDefinition> {
-    if (_connection) return _connection;
+    if (!BROWSER) {
+      throw new Error(
+        "[@rivetkit/svelte] createReactiveConnection.connect() cannot be called during SSR",
+      );
+    }
+    if (connectionValue) return connectionValue;
     const conn = source.connect();
     bindConnection(conn);
     return conn;
   }
 
   function disconnect(): Promise<void> {
-    const conn = _connection;
+    const conn = connectionValue;
 
     // A waiter may be registered before connect() is called. Disconnect still
     // settles that waiter even when there is no active transport yet.
@@ -193,6 +254,8 @@ export function createReactiveConnection(
     // Detach synchronously before running cleanup or awaiting transport
     // teardown. A slow, rejected, or unexpectedly throwing close path must
     // never leave this socket reusable by a concurrent caller.
+    connectionValue = null;
+    connStatusValue = "disconnected";
     _connection = null;
     _connStatus = "disconnected";
     _error = null;
@@ -246,13 +309,14 @@ export function createReactiveConnection(
       return _error;
     },
     get isConnected() {
-      return _connStatus === "connected";
+      return _isConnected;
     },
     connect,
     disconnect,
     dispose: disconnect,
     whenConnected(timeout = 30_000): Promise<boolean> {
-      if (_connStatus === "connected") return Promise.resolve(true);
+      if (!BROWSER) return Promise.resolve(false);
+      if (connStatusValue === "connected") return Promise.resolve(true);
 
       return new Promise<boolean>((resolve) => {
         let settled = false;
@@ -282,25 +346,21 @@ export function createReactiveConnection(
       const listener: {
         eventName: string;
         handler: (...args: unknown[]) => void;
-        unsubscribe?: () => void;
+        unsubscribe?: () => void | Promise<unknown>;
       } = { eventName, handler };
       listeners.add(listener);
 
-      if (_connection) {
-        // Cast: the actor action surface has grown large enough that
-        // rivetkit's generic `on` overload resolution hits TypeScript's
-        // recursion limit. The runtime shape is correct (string name,
-        // handler callback) — we just erase the deep union at the type
-        // boundary.
-        listener.unsubscribe = (
-          _connection as unknown as {
-            on: (e: string, h: (...a: unknown[]) => void) => () => void;
-          }
-        ).on(eventName, handler);
+      const conn = connectionValue;
+      if (conn) {
+        listener.unsubscribe = subscribeOnConnection(conn, eventName, handler);
       }
 
+      let removed = false;
       return () => {
+        if (removed) return;
+        removed = true;
         listener.unsubscribe?.();
+        listener.unsubscribe = undefined;
         listeners.delete(listener);
       };
     },

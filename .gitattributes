@@ -1,0 +1,3 @@
+# Generated Vite bundle outputs embed multiline template literals (Svelte whitespace, Three.js GLSL)
+apps/server/src/lab/app.js -whitespace
+apps/server/src/lab/style.css -whitespace

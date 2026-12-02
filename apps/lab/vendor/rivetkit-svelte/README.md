@@ -48,10 +48,11 @@ export const rivetContext = createRivetContext<AppRegistry>("AppRivet");
 
 ### Shared client app: one transport, one wrapper, many consumers
 
-This is the recommended pattern when you want component-level `useActor()` and app-level ViewModels to share the same client.
+This is the recommended pattern when you want component-level `useActor()` and app-level ViewModels to share the same client safely across SSR and the browser. Guard the raw client creation on `BROWSER` (from `esm-env` or `$app/environment`) so SSR renders never allocate a module-scoped transport:
 
 ```ts
 // lib/rivet.ts
+import { BROWSER } from "esm-env";
 import {
   createClient,
   createRivetContext,
@@ -65,6 +66,9 @@ const getClient = (() => {
   let client: ReturnType<typeof createClient<AppRegistry>> | null = null;
 
   return () => {
+    if (!BROWSER) {
+      throw new Error("Rivet client is browser-only");
+    }
     if (!client) {
       client = createClient<AppRegistry>({
         endpoint: "http://localhost:3000",
@@ -76,6 +80,8 @@ const getClient = (() => {
   };
 })();
 
+// On SSR (`!BROWSER`), `createSharedRivetKit` never caches and never calls `getClient()`
+// — it returns a fresh inert SSR facade per call.
 export const getRivet = createSharedRivetKit<AppRegistry>(getClient);
 ```
 
@@ -286,7 +292,13 @@ if (!(await probeLiveness())) actor.reconnect();
 
 `reconnect()` tears down the current connection — even a half-open **zombie** socket (NAT/LB idle cull, half-open TCP) that still reports `connStatus === "connected"` — and opens a fresh one, re-running `getParams` for a new auth token. Event subscriptions registered via `onEvent()` are automatically re-bound onto the new connection.
 
-It drives the framework core's `enabled` toggle (disable → dispose + reset to `idle` → re-enable → create from `idle`). The adapter removes `enabled` before invoking a custom `hashFunction`, so both phases always address the same framework entry. A plain `dispose()` + `mount()` cannot do this: the core only creates a connection from `idle`, and a zombie never leaves `"connected"`, so the dead socket would be reused. `reconnect()` is a no-op if the actor was never mounted.
+It delegates directly to the active enabled owner lease (`ownerLease.reconnect()`) without toggling `enabled`, so co-mounted owners on the same actor entry are never stranded disabled. It resets backoff/flap counters and retry deadlines immediately and works on both `createReactiveActor()` and `useActor()`. A plain `dispose()` + `mount()` cannot replace a zombie socket: a same-tick remount preserves retained live sockets and active retry deadlines rather than tearing down a `"connected"` socket. `reconnect()` is a no-op if the actor is not mounted or enabled.
+
+### Failed opens, refused subscriptions, and expired tokens
+
+RivetKit 3.0.6 does not dispose a connection whose open failed for good (for example the actor rejects the auth token during the handshake), and a socket closed with `auth.invalid_token` or `auth.token_expired` (without a `getToken` handler) stays `disconnected`. Refused subscriptions (`1011 auth.forbidden`) close shortly after `connected`.
+
+The bridge classifies these into an authoritative retry state (`retryMode: "active" | "backoff" | "stopped"`, `parkReason`, `attemptError`, `retryAfterUntilMs`). On backoff it disposes the parked connection and re-dials after a jittered exponential delay (250 ms doubling to 30 s, floored by any `metadata.retry_after_ms` deadline via 32-bit-safe chunked waits). Backoff and flap counters (`FLAP_GUARD_THRESHOLD = 3`) reset only after `PARKED_RESET_STABILITY_MS` (`15_000` ms) of sustained `connected` dwell, so short-lived disconnects cannot hot-loop. Each new dial re-runs `getParams` from the active enabled owner lease to mint a fresh token. Same-tick remounts preserve active retry deadlines (`earliestRetryAtMs` / `nextRetryAtMs`) and `stopped` states rather than bypassing backoff; call `reconnect()` explicitly to reset and dial immediately.
 
 ## Action Middleware
 
@@ -469,7 +481,7 @@ const actor = rivet.createReactiveActor({
 
 ### Connection Guard
 
-By default, a **lost** socket (`disconnected`) fails immediately. A first-paint handshake (`idle` / `connecting` after token mint) **waits** for `whenConnected` (capped at 30s) and then dispatches — a 200 mint is not a connected actor. The error is captured to `lastActionError` if the wait times out or the socket is gone.
+By default, a **lost** socket (`disconnected`) fails immediately. A first-paint handshake (`idle` / `connecting` after token mint) **waits** for `whenConnected` (capped at 30s) and then dispatches — a 200 mint is not a connected actor. A parked connection (`idle` with `error` set) fails at once with `ACTOR_CONNECT_FAILED`, and a waiting action fails as soon as the connection parks. The error is captured to `lastActionError` if the wait times out or the socket is gone. Guard errors carry a `code` but no `group`, so they never look like an answer from the actor.
 
 ```ts
 // guardConnection: true (default) — wait through handshake, fail if lost
@@ -484,6 +496,8 @@ await actor.increment(5);
 // After disconnect: resolves to undefined immediately
 // actor.lastActionError.code === 'ACTOR_NOT_YET_CONNECTED'
 // or actor.lastActionError.code === 'ACTOR_DISCONNECTED'
+// or, when the open failed for good (idle + error):
+// actor.lastActionError.code === 'ACTOR_CONNECT_FAILED' (cause = open error)
 
 // Disable guard — let the action attempt even when disconnected
 // (useful if you want the WebSocket queue to handle it)
@@ -651,6 +665,8 @@ If connection params contain short-lived values such as actor tokens, provide a 
 - multiple `useActor()` calls with the same actor identity share the underlying connection through the ref-counted framework core
 - `createSharedRivetKit()` prevents duplicate wrapper creation when the app already centralizes a raw client
 - proxied actor methods are cached per actor handle, keep stable identity across reconnects, and lazily cache only the current connection's nested invoker; repeated reads and reconnect-safe destructured handlers do not allocate fresh bound functions
+- raw connection members (`send`, `on`, `once`, `onStatusChange`, `onError`, `onOpen`, `onClose`, `action`, `ready`, `actorId`, `connId`, `connectionId`) come from the live connection and are never sent as actions; `toJSON`, `dispose` (on `useActor`) and `Object.prototype` names never dispatch either, so `JSON.stringify(actor)` is safe
+- an intercepted action settles through one deferred (call, deadline, or cancellation) with no per-call abort listener or `Promise.race`; the signal passed to `conn.action` is aborted only on timeout or disposal
 - `createReactiveActor()` construction does not subscribe or connect until `mount()`, keeping module-level ViewModel construction cheap
 - `warmUp()` uses raw Rivet client `getOrCreate(key, opts).resolve()` to warm actor resolution without a WebSocket, forwards `createWithInput`/`createInRegion`, supports `noCreate` via `get(key).resolve()`, and uses a collision-safe length-prefixed hash for the common no-input path instead of `JSON.stringify()`. Cyclic and BigInt-containing initialization values fall back to a non-throwing identity hash. Concurrent resolves for one identity are deduplicated, but completion clears that in-flight key so a later hover can wake an actor that has slept again. `createInRegion` is Rivet datacenter selection for newly created actors only; it does not move existing actors. (`preloadActor()` is a deprecated alias.) For the heavier tier that opens a real WebSocket ahead of time, `preConnect()` returns a caller-disposed `{ dispose() }` handle and forces `enabled: true` — use it only for high-intent signals; broad hover should prefer `warmUp()`.
 - `lastError` and `hasEverConnected` make reconnect UX easier without forcing app code to track extra flags; internal nonreactive mirrors prevent those public runes from feeding lifecycle effects back into themselves
@@ -661,8 +677,9 @@ Run `bun run --filter @rivetkit/svelte bench` to benchmark proxy reads, forwarde
 
 ## SSR Safety
 
-- `useActor()` is SSR-safe by default because `$effect` is the browser lifecycle boundary
-- `createReactiveActor()` can be created anywhere because construction does not subscribe or connect, but `mount()` should still happen in a browser lifecycle
+- `createRivetKit()`, `createRivetKitWithClient()`, `createSharedRivetKit()`, and `context.setup()` return an inert SSR facade on `!BROWSER` **before** constructing or invoking any client factory — guaranteeing 0 `/metadata` fetches, 0 WebSockets, and 0 timers during SSR
+- `createReactiveActor().mount()` is an SSR no-op returning `() => {}` (with a `DEV` warning), and `whenConnected()` resolves `false` immediately with 0 timers
+- `createReactiveConnection().connect()` throws an explicit SSR error on `!BROWSER`; `whenConnected()` resolves `false` with 0 timers
 - prefer app-local typed context over mutable request-time globals in SvelteKit code that can run during SSR
 
 ## Testing
@@ -703,9 +720,9 @@ The connection lifecycle also follows Rivet's JavaScript client contract: statef
 ## Requirements
 
 - Svelte `^5.57.0`
-- RivetKit `^2.3.27-layerr.0`
+- RivetKit `^3.0.0` (e.g. `3.1.1`)
 
-The published artifact is self-contained: its internal framework bridge forwards `getParams` through both `get()` and `getOrCreate()`. It does not rely on a consuming repository's `patchedDependencies` configuration.
+The published artifact is self-contained: its internal framework bridge, derived from `@rivetkit/framework-base` 3.0.6, forwards `getParams` through both `get()` and `getOrCreate()` and backs off parked connections. It does not rely on a consuming repository's `patchedDependencies` configuration. The RivetKit `^3.0.0` range is required because the adapter passes an `AbortSignal` to `conn.action` and re-exports `ActorConnDisposed`.
 
 ## License
 

@@ -7,11 +7,16 @@
  * @module
  */
 
+import { untrack } from "svelte";
 import {
   createRivetKit as createVanillaRivetKit,
   type ActorOptions,
+  type ActorOwnerLease,
+  type AnyActorOptions,
   type AnyActorRegistry,
   type CreateRivetKitOptions,
+  type ParkReason,
+  type RetryMode,
 } from "./internal/framework-base.js";
 import {
   type Client,
@@ -25,34 +30,40 @@ import {
 import { BROWSER, DEV } from "esm-env";
 import type { MaybeGetter } from "./internal/types.js";
 import { extract } from "./internal/extract.js";
+import { normalizeActorError } from "./errors.js";
 import {
   createConnectionInspector,
   type ConnectionInspector,
 } from "./connection-inspector.svelte.js";
 
-export type { ActorConnStatus } from "./internal/framework-base.js";
-export { createClient } from "rivetkit/client";
-export type {
-  ActorOptions,
-  AnyActorRegistry,
+export {
+  PARKED_RECREATE_BASE_MS,
+  PARKED_RECREATE_MAX_MS,
+  PARKED_RESET_STABILITY_MS,
+  FLAP_GUARD_THRESHOLD,
+  MAX_TIMEOUT_CHUNK_MS,
+  MAX_MINT_ATTEMPTS,
+  monotonicNow,
+  type AccessDeniedPolicy,
+  type ActorConnStatus,
+  type ActorOptions,
+  type AnyActorRegistry,
+  type IdActorOptions,
+  type KeyedActorOptions,
+  type ParkReason,
+  type RetryMode,
 } from "./internal/framework-base.js";
+export { createClient } from "rivetkit/client";
 
 // ---------------------------------------------------------------------------
-// Warm-up types
+// Warm-up & disposal types
 // ---------------------------------------------------------------------------
 
 /**
  * Options for warming an actor without establishing a WebSocket connection.
  *
- * Only `name` and `key` are required — these identify the actor instance.
- * `createWithInput` is optional and only needed if the actor may not exist yet
- * and requires initialization data.
- *
  * Shared by both {@link RivetKit.warmUp | warmUp} (HTTP resolve, no WS) and
  * {@link RivetKit.preConnect | preConnect} (opens a real WS).
- *
- * @typeParam Registry - The actor registry type.
- * @typeParam ActorName - The specific actor name within the registry.
  */
 export interface WarmUpActorOptions<
   Registry extends AnyActorRegistry = AnyActorRegistry,
@@ -87,19 +98,33 @@ export type PreloadActorOptions<
 /**
  * Handle returned by {@link RivetKit.preConnect | preConnect}. The caller owns
  * the connection lifecycle — call {@link PreConnectHandle.dispose | dispose} to
- * tear down the WebSocket once it is no longer needed (or once a component has
- * taken over the connection).
+ * tear down the WebSocket once it is no longer needed.
  */
 export interface PreConnectHandle {
   /** Tear down the pre-opened WebSocket connection. Safe to call more than once. */
   dispose: () => Promise<void>;
 }
 
-// Precomputed, immutable consumer-own knownProps Sets — these contain
-// only the props that live on the consumer's `inner` object (mount,
-// dispose, onEvent). Reactive state props are switched inline in the
-// proxy.get trap, so they don't need to be in the Set.
-const USE_ACTOR_OWN_PROPS: ReadonlySet<string> = new Set<string>(["onEvent"]);
+/** Options for {@link RivetKit.dispose}. */
+export interface DisposeRivetKitOptions {
+  /**
+   * Whether to also dispose the underlying raw `Client`.
+   * Defaults to `true` when constructed via `createRivetKit()` (`ownsClient`)
+   * and `false` when constructed via `createRivetKitWithClient()`.
+   */
+  disposeClient?: boolean;
+  /**
+   * Maximum time in ms to wait for graceful socket close promises before
+   * resolving `dispose()`. Defaults to `2_000`.
+   */
+  timeoutMs?: number;
+}
+
+// Precomputed, immutable consumer-own knownProps Sets.
+const USE_ACTOR_OWN_PROPS: ReadonlySet<string> = new Set<string>([
+  "onEvent",
+  "reconnect",
+]);
 const REACTIVE_ACTOR_OWN_PROPS: ReadonlySet<string> = new Set<string>([
   "mount",
   "dispose",
@@ -107,72 +132,216 @@ const REACTIVE_ACTOR_OWN_PROPS: ReadonlySet<string> = new Set<string>([
   "reconnect",
 ]);
 
+// Public `ActorConnRaw` members in RivetKit 3.0.6.
+const RAW_CONNECTION_MEMBERS: ReadonlySet<string> = new Set<string>([
+  "action",
+  "send",
+  "on",
+  "once",
+  "onError",
+  "onOpen",
+  "onClose",
+  "onStatusChange",
+  "ready",
+  "actorId",
+  "connId",
+  "connectionId",
+]);
+
+// Names that coercion, serialization and devtools read off any object.
+const OBJECT_PROTOTYPE_MEMBERS: ReadonlySet<string> = new Set<string>([
+  "constructor",
+  "toString",
+  "toLocaleString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+]);
+
+interface ConnectionGuardErrorParams {
+  actionName: string;
+  connStatus: ActorConnStatus;
+  retryMode: RetryMode;
+  effectiveEnabled: boolean;
+  attemptError: Error | null;
+  error: Error | null;
+}
+
+/**
+ * Guard error for an action dispatched without an eligible live socket.
+ *
+ * Precedence:
+ * 1. `!effectiveEnabled` -> `ACTOR_DISABLED` (always wins over backoff/stopped)
+ * 2. `retryMode === "backoff" || retryMode === "stopped"` -> `ACTOR_CONNECT_FAILED`
+ *    (with `attemptError ?? error` as `cause`, including `create_failed`)
+ * 3. `connStatus === "idle" || connStatus === "connecting"` -> `ACTOR_NOT_YET_CONNECTED`
+ * 4. otherwise -> `ACTOR_DISCONNECTED`
+ *
+ * No guard error carries a `group` property: it is not an actor answer.
+ */
+function connectionGuardError({
+  actionName,
+  connStatus,
+  retryMode,
+  effectiveEnabled,
+  attemptError,
+  error,
+}: ConnectionGuardErrorParams): Error {
+  if (!effectiveEnabled) {
+    return Object.assign(
+      new Error(`Action "${actionName}" called while the actor is disabled`),
+      { code: "ACTOR_DISABLED", connStatus },
+    );
+  }
+  if (retryMode === "backoff" || retryMode === "stopped") {
+    const cause = attemptError ?? error;
+    const msg = cause
+      ? `Action "${actionName}" called after the connection failed to open: ${cause.message}`
+      : `Action "${actionName}" called while the connection is parked (${retryMode})`;
+    return Object.assign(
+      cause ? new Error(msg, { cause }) : new Error(msg),
+      { code: "ACTOR_CONNECT_FAILED", connStatus },
+    );
+  }
+  const notYet = connStatus === "idle" || connStatus === "connecting";
+  return Object.assign(
+    new Error(
+      `Action "${actionName}" called while ${notYet ? "not yet connected" : "disconnected"}`,
+    ),
+    {
+      code: notYet ? "ACTOR_NOT_YET_CONNECTED" : "ACTOR_DISCONNECTED",
+      connStatus,
+    },
+  );
+}
+
+function actorDisposedError(actionName: string): Error {
+  return Object.assign(
+    new Error(`Action "${actionName}" called after RivetKit was disposed`),
+    { code: "ACTOR_DISPOSED" },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Hoisted stateless action-middleware helpers (F26)
+// ---------------------------------------------------------------------------
+
+function toError(error: unknown): Error {
+  return normalizeActorError(error);
+}
+
+function runCallback1<A>(
+  callback: ((a: A) => void) | undefined,
+  a: A,
+  previousError: Error | null,
+): Error | null {
+  if (!callback) return previousError;
+  try {
+    callback(a);
+    return previousError;
+  } catch (error) {
+    return previousError ?? toError(error);
+  }
+}
+
+function runCallback2<A, B>(
+  callback: ((a: A, b: B) => void) | undefined,
+  a: A,
+  b: B,
+  previousError: Error | null,
+): Error | null {
+  if (!callback) return previousError;
+  try {
+    callback(a, b);
+    return previousError;
+  } catch (error) {
+    return previousError ?? toError(error);
+  }
+}
+
+function evaluateThrowPolicy(
+  throwMode: ActionDefaults["throwOnError"],
+  throwIsFn: boolean,
+  err: Error,
+  actionName: string,
+  callbackError: Error | null,
+): { reject: boolean; value: unknown } {
+  if (callbackError) return { reject: true, value: callbackError };
+  let shouldThrow: boolean;
+  try {
+    shouldThrow = throwIsFn
+      ? (throwMode as (e: Error, n: string) => boolean)(err, actionName)
+      : throwMode === true;
+  } catch (error) {
+    return { reject: true, value: toError(error) };
+  }
+  return shouldThrow
+    ? { reject: true, value: err }
+    : { reject: false, value: undefined };
+}
+
+// ---------------------------------------------------------------------------
+// Cycle-safe reactive value snapshotter (F18)
+// ---------------------------------------------------------------------------
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Traverse plain objects and arrays recursively inside a tracked Svelte 5
+ * `$effect` region so in-place nested `$state` mutations register as
+ * dependencies before entering `untrack()`. Non-plain objects (Dates, Maps,
+ * class instances, functions) are read and preserved by reference.
+ */
+function readReactiveValue<T>(
+  value: T,
+  seen: WeakSet<object> = new WeakSet(),
+): T {
+  if (typeof value !== "object" || value === null) return value;
+  if (seen.has(value)) return value;
+  if (Array.isArray(value)) {
+    seen.add(value);
+    const copy = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      copy[i] = readReactiveValue(value[i], seen);
+    }
+    return copy as unknown as T;
+  }
+  if (isPlainObject(value)) {
+    seen.add(value);
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      copy[key] = readReactiveValue(value[key], seen);
+    }
+    return copy as T;
+  }
+  return value;
+}
+
 // ---------------------------------------------------------------------------
 // Action middleware types
 // ---------------------------------------------------------------------------
 
 /**
  * Configuration for action call middleware.
- *
- * When provided to `useActor` or `createReactiveActor` (via `actionDefaults`),
- * every proxied action call is wrapped with timeout, error capture, and
- * reactive loading state tracking.
- *
- * Inspired by TanStack Query's mutation options and Zod's safeParse pattern:
- * - Errors are captured to `lastActionError` reactive state by default
- * - `throwOnError` controls whether the promise also rejects (default: `false`)
- * - Lifecycle callbacks (`onActionStart`, `onActionSuccess`, etc.) fire
- *   at the definition level — always, regardless of component mount state
  */
 export interface ActionDefaults {
-  /**
-   * Timeout in milliseconds for action calls.
-   *
-   * When an action exceeds this duration, the promise resolves to `undefined`
-   * (or rejects if `throwOnError` is enabled) and `lastActionError` is set
-   * to a timeout error. This bounds the local caller only; actor-side work
-   * already in progress is not cancelled.
-   *
-   * Default: none (actions run until the actor responds or the connection
-   * drops — Rivet's server-side `actionTimeout` is the ultimate backstop).
-   */
+  /** Timeout in milliseconds for action calls. */
   timeout?: number;
   /** Finite positive per-action deadlines; invalid entries fall back to timeout. */
   timeoutByAction?: Readonly<Record<string, number>>;
-
   /**
    * Controls whether action errors reject the returned promise.
-   *
-   * - `false` (default): Errors are captured to `lastActionError` reactive
-   *   state. The promise resolves to `undefined`. This is the "safe" mode —
-   *   no try/catch needed at the call site.
-   * - `true`: Errors are captured to `lastActionError` AND re-thrown.
-   *   The caller must handle the rejection.
-   * - `(error, actionName) => boolean`: Called per-error to decide.
-   *
-   * Follows TanStack Query's mutation convention where reactive error state
-   * is the primary error channel in UI frameworks.
+   * Defaults to `false` (captured to `lastActionError`, resolves `undefined`).
    */
   throwOnError?: boolean | ((error: Error, actionName: string) => boolean);
-
-  /**
-   * Guard against calling actions while disconnected.
-   *
-   * When `true` (default), a lost connection (`disconnected` / error-like)
-   * fails immediately. A first-paint handshake (`idle` / `connecting`) waits
-   * for {@link ReactiveActor.whenConnected} and then dispatches — a 200
-   * token mint is not a connected actor, and failing those calls left
-   * `setActiveContext` / `createDraft` dead after mint (002).
-   */
+  /** Guard against calling actions while disconnected or disabled. Default: `true`. */
   guardConnection?: boolean;
-
-  /**
-   * Called when any action call starts.
-   *
-   * Lifecycle callbacks are observational. If one throws, the returned action
-   * promise rejects with that callback error after internal tracking is cleaned
-   * up, regardless of `throwOnError`.
-   */
+  /** Called when any action call starts. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   onActionStart?: (actionName: string, args: any[]) => void;
   /** Called when an action completes successfully. */
@@ -183,48 +352,21 @@ export interface ActionDefaults {
   onActionSettled?: (actionName: string) => void;
 }
 
-/**
- * Internal interceptor function type. Built from {@link ActionDefaults}
- * and applied by the stable recursive action proxy.
- *
- * @param actionName - The name of the actor action being called.
- * @param args - Arguments passed to the action.
- * @param call - The original action call (delegates to the live connection).
- * @returns The action result, or `undefined` if the error was swallowed.
- */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type ActionInterceptor = (
   actionName: string,
   args: any[],
-  call: (signal?: AbortSignal) => any,
+  invokeFallback: (...callArgs: unknown[]) => unknown,
 ) => Promise<any>;
 
 // ---------------------------------------------------------------------------
 // Shared types
 // ---------------------------------------------------------------------------
 
-/**
- * Proxied actor methods forwarded from the underlying connection at runtime.
- *
- * RivetKit's deeply nested conditional types inside `ActorConn` exceed
- * TypeScript's instantiation depth limit when
- * wrapped in `Omit`. This permissive index signature preserves the
- * "call any actor action on the object" DX while avoiding TS2589.
- * All reactive state properties above remain fully typed.
- *
- * **Note:** Actor method calls are untyped at the package level due to
- * this TypeScript constraint. Consumers should use typed client interfaces
- * from their actor registry for type safety at the call site.
- */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type ProxiedActorMethods = Record<string, (...args: any[]) => any>;
 
-/**
- * Reactive action tracking state, available when `actionDefaults` is configured.
- *
- * These properties are `$state`-backed — reads in `$derived`, `$effect`,
- * or template expressions are automatically tracked by Svelte 5.
- */
+/** Reactive action tracking state, available when `actionDefaults` is configured. */
 interface ActionTrackingState {
   /** `true` when any action call is in-flight. */
   readonly isMutating: boolean;
@@ -240,15 +382,6 @@ interface ActionTrackingState {
 
 /**
  * Reactive actor state returned by {@link RivetKit.useActor | useActor}.
- *
- * All actor actions (e.g. `sendMessage`, `getState`) are available directly
- * on the object via Proxy forwarding to the underlying connection.
- *
- * Every property is backed by Svelte 5 `$state` — reads inside
- * `$derived` / `$effect` / template expressions are automatically tracked.
- *
- * @typeParam Registry - The actor registry type.
- * @typeParam ActorName - The specific actor name within the registry.
  */
 export type ActorState<
   Registry extends AnyActorRegistry = AnyActorRegistry,
@@ -259,37 +392,43 @@ export type ActorState<
   readonly connection: ActorConn<AnyActorDefinition> | null;
   /** The actor handle used to create the connection. */
   readonly handle: ActorHandle<AnyActorDefinition> | null;
-  /** Current connection lifecycle status (`"idle"` | `"connecting"` | `"connected"` | `"reconnecting"` | `"disconnected"`). */
+  /** Current connection lifecycle status. */
   readonly connStatus: ActorConnStatus;
-  /** Last connection error, or `null`. */
+  /** Most recent diagnostic connection error, or `null`. */
   readonly error: Error | null;
+  /** Current non-connected open/close attempt error (isolated from standalone connected errors). */
+  readonly attemptError: Error | null;
   /** Most recent non-null connection error observed for this actor. */
   readonly lastError: Error | null;
+  /** Current bridge retry state (`"active"` | `"backoff"` | `"stopped"`). */
+  readonly retryMode: RetryMode;
+  /** Structured reason why the entry is currently parked/stopped, or `null`. */
+  readonly parkReason: ParkReason | null;
+  /** Monotonic timestamp (`performance.now()`, else `Date.now()`) before which retry will not dial, or `null`. */
+  readonly retryAfterUntilMs: number | null;
   /** `true` when `connStatus === "connected"`. */
   readonly isConnected: boolean;
   /** `true` once this actor has connected successfully at least once. */
   readonly hasEverConnected: boolean;
-  /** Internal hash identifying this actor instance. */
+  /** Opaque wrapper-namespaced diagnostic identifier (never contains params/tokens). */
   readonly hash: string;
   /**
    * Subscribe to a named event broadcast by the actor.
    *
-   * The subscription is automatically cleaned up when the component unmounts.
-   * Must be called during component initialization (alongside `useActor`).
-   *
-   * @param eventName - The event name to listen for.
-   * @param handler - Callback invoked when the event fires.
+   * Survives reconnects, is safe to call before the first connect, returns an
+   * idempotent early-unsubscribe function, and is automatically cleaned up
+   * when the component unmounts.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  onEvent: (eventName: string, handler: (...args: any[]) => void) => void;
+  onEvent: (eventName: string, handler: (...args: any[]) => void) => () => void;
+  /**
+   * Force a brand-new connection for this actor entry when this owner is
+   * live and enabled. Resets retry/park counters and deadlines.
+   */
+  reconnect: () => void;
   /**
    * Returns a promise that resolves to `true` when the actor connects,
-   * or `false` if the timeout elapses first.
-   *
-   * Resolves immediately if already connected. Eliminates the need for
-   * manual `setInterval` polling loops when waiting for connection readiness.
-   *
-   * @param timeout - Maximum time to wait in milliseconds (default: 30000).
+   * or `false` if the timeout elapses first (or immediately on SSR).
    */
   whenConnected: (timeout?: number) => Promise<boolean>;
 } & ActionTrackingState &
@@ -297,12 +436,6 @@ export type ActorState<
 
 /**
  * Reactive actor handle returned by {@link RivetKit.createReactiveActor | createReactiveActor}.
- *
- * All actor actions are automatically available as methods via Proxy
- * forwarding to the underlying connection.
- *
- * @typeParam Registry - The actor registry type.
- * @typeParam ActorName - The specific actor name within the registry.
  */
 export type ReactiveActorHandle<
   Registry extends AnyActorRegistry,
@@ -314,85 +447,45 @@ export type ReactiveActorHandle<
   readonly handle: ActorHandle<AnyActorDefinition> | null;
   /** Current connection lifecycle status. */
   readonly connStatus: ActorConnStatus;
-  /** Last connection error, or `null`. */
+  /** Most recent diagnostic connection error, or `null`. */
   readonly error: Error | null;
+  /** Current non-connected open/close attempt error (isolated from standalone connected errors). */
+  readonly attemptError: Error | null;
   /** Most recent non-null connection error observed for this actor. */
   readonly lastError: Error | null;
+  /** Current bridge retry state (`"active"` | `"backoff"` | `"stopped"`). */
+  readonly retryMode: RetryMode;
+  /** Structured reason why the entry is currently parked/stopped, or `null`. */
+  readonly parkReason: ParkReason | null;
+  /** Monotonic timestamp (`performance.now()`, else `Date.now()`) before which retry will not dial, or `null`. */
+  readonly retryAfterUntilMs: number | null;
   /** `true` when `connStatus === "connected"`. */
   readonly isConnected: boolean;
   /** `true` once this actor has connected successfully at least once. */
   readonly hasEverConnected: boolean;
-  /** Internal hash identifying this actor instance. */
+  /** Opaque wrapper-namespaced diagnostic identifier (never contains params/tokens). */
   readonly hash: string;
-  /**
-   * Start the connection lifecycle.
-   *
-   * Framework-base handles ref counting internally — multiple mounts
-   * to the same actor share one WebSocket.
-   *
-   * @returns An unmount function to decrement the ref count.
-   */
+  /** Start the connection lifecycle. Returns an idempotent unmount function. */
   mount(): () => void;
-  /**
-   * Clean up all event subscriptions and the framework-base state subscription.
-   * Call this when the reactive actor is no longer needed.
-   */
+  /** Clean up all mounts, subscriptions, waiters, and event listeners. */
   dispose(): void;
   /**
-   * Force a brand-new underlying connection, tearing down the current one even
-   * when it is a half-open "zombie" socket still reporting `connected` (NAT/LB
-   * idle cull, half-open TCP). Drives framework-base's `enabled` toggle —
-   * disabling disposes the live connection and resets the actor to `idle`,
-   * re-enabling re-creates from `idle` — so a stale socket is replaced rather
-   * than reused (`getParams` re-runs, minting a fresh auth token).
-   *
-   * A plain `dispose()` + `mount()` cannot do this: framework-base only creates
-   * a connection from `idle`, and a zombie still reports `connected`, so the dead
-   * socket would be reused. No-op when the actor was never mounted.
-   *
-   * Event subscriptions registered via {@link onEvent} are automatically
-   * re-bound onto the fresh connection.
+   * Force a brand-new connection (replacing zombies or reviving stopped/backed-off
+   * entries) when this handle has a live enabled mount.
    */
   reconnect(): void;
   /**
-   * Subscribe to an actor broadcast event.
-   *
-   * Automatically re-binds when the connection changes (e.g. after reconnect).
-   *
-   * @param eventName - The event name to listen for.
-   * @param handler - Callback invoked when the event fires.
-   * @returns An unsubscribe function.
+   * Subscribe to an actor broadcast event. Automatically re-binds on reconnect.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   onEvent(eventName: string, handler: (...args: any[]) => void): () => void;
   /**
    * Returns a promise that resolves to `true` when the actor connects,
-   * or `false` if the timeout elapses first.
-   *
-   * Resolves immediately if already connected. Eliminates the need for
-   * manual `setInterval` polling loops when waiting for connection readiness.
-   *
-   * @param timeout - Maximum time to wait in milliseconds (default: 30000).
+   * or `false` if the timeout elapses first (or immediately on SSR).
    */
   whenConnected(timeout?: number): Promise<boolean>;
 } & ActionTrackingState &
   ProxiedActorMethods;
-
-// ---------------------------------------------------------------------------
-// Proxy helper — wraps a getter-based inner object so unknown props
-// forward to the live actor connection. Used by both useActor and
-// createReactiveActor. Closure-based $state avoids the Proxy + private
-// field incompatibility that exists with Svelte 5 class-field $state.
-//
-// When an interceptAction function is provided (built from actionDefaults),
-// every proxied method call is wrapped with it — enabling timeout, error
-// capture, and reactive loading state tracking without manual wrapping.
-// ---------------------------------------------------------------------------
-
-// The per-actor proxy is now built inside `createActorCoreState.createProxy`
-// so its `get` trap reads `_connection` directly without going through an
-// indirection function. This eliminates a function-call frame on every
-// `actor.someProp` access.
 
 // ---------------------------------------------------------------------------
 // Action defaults merge helper
@@ -400,9 +493,8 @@ export type ReactiveActorHandle<
 
 /**
  * Shallow-merge client-level and actor-level action defaults.
- * Actor-level values override client-level. `undefined` at actor level
- * does NOT clear a client-level value (use explicit `null` convention
- * if clearing is needed in the future).
+ * Actor-level values override client-level. Explicit `undefined` keys on
+ * `actorLevel` are omitted so they do NOT overwrite a client-level value.
  */
 function mergeActionDefaults(
   clientLevel: ActionDefaults | undefined,
@@ -411,7 +503,14 @@ function mergeActionDefaults(
   if (!clientLevel && !actorLevel) return undefined;
   if (!clientLevel) return actorLevel;
   if (!actorLevel) return clientLevel;
-  return { ...clientLevel, ...actorLevel };
+  const merged: ActionDefaults = { ...clientLevel };
+  for (const key of Object.keys(actorLevel) as Array<keyof ActionDefaults>) {
+    const val = actorLevel[key];
+    if (val !== undefined) {
+      (merged as Record<string, unknown>)[key] = val;
+    }
+  }
+  return merged;
 }
 
 // ---------------------------------------------------------------------------
@@ -421,122 +520,33 @@ function mergeActionDefaults(
 /**
  * The main RivetKit instance — returned by {@link createRivetKit} and
  * {@link createRivetKitWithClient}.
- *
- * Provides two APIs for connecting to actors:
- * - {@link RivetKit.useActor | useActor} — component-scoped, `$effect`-managed lifecycle.
- * - {@link RivetKit.createReactiveActor | createReactiveActor} — manual lifecycle for singletons and ViewModels.
- *
- * @typeParam Registry - The actor registry type.
  */
 export interface RivetKit<Registry extends AnyActorRegistry> {
-  /**
-   * Connect to an actor and receive reactive state with auto-proxied methods.
-   *
-   * Must be called during component initialization (inside `<script>`).
-   * Lifecycle is managed automatically via `$effect`.
-   *
-   * Accepts a static options object or a `MaybeGetter` thunk for reactive args:
-   *
-   * @example
-   * ```typescript
-   * // Static
-   * useActor({ name: 'counter', key: ['main'] })
-   * // Reactive — re-subscribes when roomId changes
-   * useActor(() => ({ name: 'chatRoom', key: [roomId] }))
-   * ```
-   *
-   * @param opts - Actor options or a getter returning actor options.
-   * @returns A reactive, proxied object with actor state and methods.
-   */
   useActor: <
     ActorName extends keyof ExtractActorsFromRegistry<Registry> & string,
   >(
     opts: MaybeGetter<SvelteActorOptions<Registry, ActorName>>,
   ) => ActorState<Registry, ActorName>;
 
-  /**
-   * Create a reactive actor handle with auto-proxied methods.
-   *
-   * Safe to call outside components (e.g. in a `.svelte.ts` module for
-   * singletons). Lifecycle is manual via `mount()` / `dispose()`.
-   * All actor actions are available directly on the returned object.
-   *
-   * @param opts - Actor options (name, key, params, etc.).
-   * @returns A reactive, proxied handle with actor state, methods, and lifecycle controls.
-   */
   createReactiveActor: <
     ActorName extends keyof ExtractActorsFromRegistry<Registry> & string,
   >(
     opts: SvelteActorOptions<Registry, ActorName>,
   ) => ReactiveActorHandle<Registry, ActorName>;
 
-  /**
-   * Warm an actor without establishing a WebSocket connection.
-   *
-   * Sends a single HTTP `PUT /actors` (getOrCreate + resolve) to ensure the
-   * actor instance exists and is running. Useful for warming actors on hover
-   * to eliminate cold-start latency on subsequent connections — similar to
-   * SvelteKit's `data-sveltekit-preload-data` pattern.
-   *
-   * - **No WebSocket** — only an HTTP resolve call, no persistent connection.
-   * - **Deduplicates** — same actor (name + key) is only resolved once per
-   *   RivetKit instance. Failed attempts are removed from the dedup set so
-   *   retries work.
-   * - **Fire-and-forget** — errors are silently caught. Warm-up failure
-   *   should never affect user experience.
-   *
-   * For the heavier tier that opens a real WebSocket ahead of time, see
-   * {@link RivetKit.preConnect | preConnect}.
-   *
-   * @example
-   * ```typescript
-   * // Warm a document actor on hover
-   * rivet.warmUp({ name: 'document', key: ['doc', docId] });
-   * ```
-   *
-   * @param opts - Actor name and key to warm.
-   */
   warmUp: <
     ActorName extends keyof ExtractActorsFromRegistry<Registry> & string,
   >(
     opts: WarmUpActorOptions<Registry, ActorName>,
   ) => void;
 
-  /**
-   * @deprecated Renamed to {@link RivetKit.warmUp | warmUp}. Kept as an alias
-   * for back-compat; will be removed in a future major.
-   */
+  /** @deprecated Renamed to {@link RivetKit.warmUp | warmUp}. */
   preloadActor: <
     ActorName extends keyof ExtractActorsFromRegistry<Registry> & string,
   >(
     opts: WarmUpActorOptions<Registry, ActorName>,
   ) => void;
 
-  /**
-   * Pre-open a real WebSocket connection to an actor ahead of time.
-   *
-   * The deliberate, heavier tier above {@link RivetKit.warmUp | warmUp}: this
-   * opens (and keeps open) an actual connection so a subsequent component mount
-   * finds the socket already connected. Use it only for high-intent signals —
-   * broad hover should prefer `warmUp`, which costs a single HTTP call.
-   *
-   * - **Opens a WebSocket** — and keeps it open until you dispose it.
-   * - **Caller owns the lifecycle** — you MUST call the returned
-   *   `dispose()` when the connection is no longer needed, otherwise the
-   *   socket leaks. (Connection sharing means a component that mounts the
-   *   same actor reuses this socket.)
-   * - **SSR-safe** — a no-op handle is returned during SSR.
-   *
-   * @example
-   * ```typescript
-   * const handle = rivet.preConnect({ name: 'chat', key: ['room', id] });
-   * // later, once the user navigated away without entering the room:
-   * await handle.dispose();
-   * ```
-   *
-   * @param opts - Actor options (name, key, params, etc.).
-   * @returns A handle whose `dispose()` tears the connection down.
-   */
   preConnect: <
     ActorName extends keyof ExtractActorsFromRegistry<Registry> & string,
   >(
@@ -544,60 +554,45 @@ export interface RivetKit<Registry extends AnyActorRegistry> {
   ) => PreConnectHandle;
 
   /**
-   * Live registry of package-managed sockets. Present only when
-   * {@link SvelteRivetKitOptions.connectionInspector} is `true`; otherwise
-   * `null` and applyState does not report. Lists distinct sockets by
-   * actor name + key (never params or tokens).
+   * Promptly wake entries currently parked in `"backoff"` (e.g. on browser
+   * `online` recovery) while strictly honoring any active `retryAfterUntilMs`
+   * server floor and never waking `"stopped"` entries.
+   */
+  wakeParked: () => void;
+
+  /**
+   * Synchronously retire this wrapper (releasing all active leases, settling
+   * pre-mount and in-flight waiters, blocking new mounts/actions/warm-ups)
+   * and wait up to `timeoutMs` (default 2 s) for tracked socket closes.
+   * Idempotent; concurrent calls return the same memoized promise.
+   */
+  dispose: (opts?: DisposeRivetKitOptions) => Promise<void>;
+
+  /**
+   * Live registry of package-managed sockets. Present when
+   * {@link SvelteRivetKitOptions.connectionInspector} is `true` or a
+   * {@link ConnectionInspector} instance; otherwise `null`.
    */
   connectionInspector: ConnectionInspector | null;
 }
 
 // ---------------------------------------------------------------------------
-// Factory functions
+// Factory options
 // ---------------------------------------------------------------------------
 
-/**
- * Options for creating a RivetKit instance, extending framework-base options
- * with Svelte-specific action middleware defaults.
- */
 export interface SvelteRivetKitOptions<
   Registry extends AnyActorRegistry,
 > extends CreateRivetKitOptions<Registry> {
-  /**
-   * Default action middleware applied to all actors created by this instance.
-   *
-   * Per-actor `actionDefaults` (in `useActor`/`createReactiveActor` options)
-   * shallow-merge on top of these client-level defaults.
-   *
-   * @example
-   * ```typescript
-   * const rivet = createRivetKit<AppRegistry>('http://localhost:3000', {
-   *   actionDefaults: {
-   *     timeout: 30_000,
-   *     onActionError: (err, name) => errorTelemetry(name, err),
-   *   },
-   * });
-   * ```
-   */
+  /** Default action middleware applied to all actors created by this instance. */
   actionDefaults?: ActionDefaults;
-
   /**
    * Opt-in live connection registry for local-dev overlays.
-   *
-   * When `true`, the returned RivetKit exposes {@link RivetKit.connectionInspector}
-   * and `useActor` / `createReactiveActor` / `preConnect` report status at
-   * applyState. Off by default — production callers must not enable this.
-   * The registry never records `params`, `getParams`, tokens, or payloads.
+   * Pass `true` to create a dedicated inspector or pass an existing
+   * {@link ConnectionInspector} instance to share one across wrappers.
    */
-  connectionInspector?: boolean;
+  connectionInspector?: boolean | ConnectionInspector;
 }
 
-/**
- * Actor options accepted by the Svelte adapter.
- *
- * Extends framework-base options with per-actor action middleware defaults.
- * Actor-level values shallow-merge over client-level defaults.
- */
 export type SvelteActorOptions<
   Registry extends AnyActorRegistry,
   ActorName extends keyof ExtractActorsFromRegistry<Registry> & string,
@@ -605,127 +600,261 @@ export type SvelteActorOptions<
   actionDefaults?: ActionDefaults;
 };
 
+// ---------------------------------------------------------------------------
+// Inert SSR facade (F5)
+// ---------------------------------------------------------------------------
+
+function createSsrActorHandle(
+  kind: "useActor" | "createReactiveActor",
+  actionDefaults?: ActionDefaults,
+): unknown {
+  const cachedMethods = new Map<string, unknown>();
+  const ownProps =
+    kind === "useActor" ? USE_ACTOR_OWN_PROPS : REACTIVE_ACTOR_OWN_PROPS;
+  const noop = () => {};
+  const noopUnsub = () => () => {};
+  const resolvedWhenConnected = () => Promise.resolve(false);
+
+  const inner: Record<string, unknown> =
+    kind === "useActor"
+      ? {
+          onEvent: noopUnsub,
+          reconnect: noop,
+        }
+      : {
+          mount: () => {
+            if (DEV && !BROWSER) {
+              console.warn(
+                "[@rivetkit/svelte] createReactiveActor.mount() called during SSR. " +
+                  "Mount should only be called in browser lifecycle (onMount, $effect, etc.).",
+              );
+            }
+            return noop;
+          },
+          dispose: noop,
+          reconnect: noop,
+          onEvent: noopUnsub,
+        };
+
+  function getActionStub(actionName: string): unknown {
+    const cached = cachedMethods.get(actionName);
+    if (cached !== undefined) return cached;
+    const callable = (): Promise<unknown> => {
+      const err = connectionGuardError({
+        actionName,
+        connStatus: "idle",
+        retryMode: "active",
+        effectiveEnabled: true,
+        attemptError: null,
+        error: null,
+      });
+      if (actionDefaults) {
+        const mode = actionDefaults.throwOnError;
+        const shouldThrow =
+          typeof mode === "function" ? mode(err, actionName) : mode === true;
+        return shouldThrow ? Promise.reject(err) : Promise.resolve(undefined);
+      }
+      return Promise.reject(err);
+    };
+    const proxy = new Proxy(callable, {
+      get(target, prop, receiver) {
+        if (typeof prop !== "string") return Reflect.get(target, prop, receiver);
+        if (prop === "then") return undefined;
+        return getActionStub(`${actionName}.${prop}`);
+      },
+    });
+    cachedMethods.set(actionName, proxy);
+    return proxy;
+  }
+
+  return new Proxy(inner, {
+    get(target, prop, receiver) {
+      if (typeof prop !== "string") return Reflect.get(target, prop, receiver);
+      switch (prop) {
+        case "then":
+          return undefined;
+        case "connStatus":
+          return "idle";
+        case "isConnected":
+          return false;
+        case "connection":
+          return null;
+        case "handle":
+          return null;
+        case "error":
+          return null;
+        case "attemptError":
+          return null;
+        case "lastError":
+          return null;
+        case "retryMode":
+          return "active";
+        case "parkReason":
+          return null;
+        case "retryAfterUntilMs":
+          return null;
+        case "hasEverConnected":
+          return false;
+        case "hash":
+          return "";
+        case "isMutating":
+          return false;
+        case "pendingActions":
+          return 0;
+        case "lastActionError":
+          return null;
+        case "lastAction":
+          return null;
+        case "resetActionState":
+          return noop;
+        case "whenConnected":
+          return resolvedWhenConnected;
+      }
+      if (ownProps.has(prop)) return target[prop];
+      if (prop === "dispose" || prop === "toJSON") return undefined;
+      if (RAW_CONNECTION_MEMBERS.has(prop)) return undefined;
+      if (OBJECT_PROTOTYPE_MEMBERS.has(prop)) {
+        return Reflect.get(target, prop, receiver);
+      }
+      return getActionStub(prop);
+    },
+  });
+}
+
+/**
+ * Create a completely inert SSR `RivetKit` facade. Performs zero client
+ * construction, zero `/metadata` fetches, zero WebSockets, and zero timers.
+ *
+ * @internal
+ */
+export function createSsrRivetKit<Registry extends AnyActorRegistry>(
+  clientActionDefaults?: ActionDefaults,
+): RivetKit<Registry> {
+  const noop = () => {};
+  const noopDispose = async () => {};
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return {
+    useActor: (optsOrGetter: MaybeGetter<any>) => {
+      const initial = extract(optsOrGetter);
+      return createSsrActorHandle(
+        "useActor",
+        mergeActionDefaults(clientActionDefaults, initial?.actionDefaults),
+      );
+    },
+    createReactiveActor: (actorOpts: any) =>
+      createSsrActorHandle(
+        "createReactiveActor",
+        mergeActionDefaults(clientActionDefaults, actorOpts?.actionDefaults),
+      ),
+    warmUp: noop,
+    preloadActor: noop,
+    preConnect: () => ({ dispose: noopDispose }),
+    wakeParked: noop,
+    dispose: noopDispose,
+    connectionInspector: null,
+  } as unknown as RivetKit<Registry>;
+}
+
+// ---------------------------------------------------------------------------
+// Factory functions
+// ---------------------------------------------------------------------------
+
 /**
  * Create a RivetKit instance with a new client.
  *
- * @param clientInput - Endpoint URL or client config passed to `createClient()`.
- * @param opts - Optional configuration including action middleware defaults.
- * @returns A {@link RivetKit} instance with `useActor` and `createReactiveActor`.
- *
- * @example
- * ```typescript
- * const rivet = createRivetKit<AppRegistry>('http://localhost:3000');
- *
- * // With client-level action defaults
- * const rivet = createRivetKit<AppRegistry>('http://localhost:3000', {
- *   actionDefaults: { timeout: 30_000, throwOnError: false },
- * });
- * ```
+ * SSR-safe: on the server (`!BROWSER`), returns an inert SSR facade BEFORE
+ * calling `createClient()`, guaranteeing zero `/metadata` HTTP lookups, zero
+ * sockets, and zero timers.
  */
 export function createRivetKit<Registry extends AnyActorRegistry>(
   clientInput?: Parameters<typeof createClient<Registry>>[0],
   opts?: SvelteRivetKitOptions<Registry>,
 ): RivetKit<Registry> {
-  return createRivetKitWithClient<Registry>(
+  if (!BROWSER) {
+    return createSsrRivetKit<Registry>(opts?.actionDefaults);
+  }
+  return createRivetKitInternal<Registry>(
     createClient<Registry>(clientInput),
-    opts,
+    opts ?? {},
+    true,
   );
 }
 
 /**
  * Create a RivetKit instance with a pre-existing client.
  *
- * @param client - An existing rivetkit `Client` instance.
- * @param opts - Optional configuration including action middleware defaults.
- * @returns A {@link RivetKit} instance with `useActor` and `createReactiveActor`.
- *
- * @example
- * ```typescript
- * import { createClient } from 'rivetkit/client';
- * const client = createClient<AppRegistry>('http://localhost:3000');
- * const rivet = createRivetKitWithClient<AppRegistry>(client);
- * ```
+ * SSR-safe: on the server (`!BROWSER`), returns an inert SSR facade without
+ * caching or touching `client`.
  */
 export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
   client: Client<Registry>,
   opts: SvelteRivetKitOptions<Registry> = {},
 ): RivetKit<Registry> {
-  // Internal implementations erase the ActorName generic. The deeply nested
-  // conditional types inside ActorConn (rivetkit 2.1.10) exceed TypeScript's
-  // instantiation depth when evaluated in generic function bodies. The public
-  // RivetKit<Registry> interface provides full type safety to consumers.
+  if (!BROWSER) {
+    return createSsrRivetKit<Registry>(opts.actionDefaults);
+  }
+  return createRivetKitInternal<Registry>(client, opts, false);
+}
+
+function createRivetKitInternal<Registry extends AnyActorRegistry>(
+  client: Client<Registry>,
+  opts: SvelteRivetKitOptions<Registry>,
+  ownsClient: boolean,
+): RivetKit<Registry> {
   const {
     actionDefaults: clientActionDefaults,
-    connectionInspector: enableInspector = false,
+    connectionInspector: inspectorOption = false,
     hashFunction: customHashFunction,
     ...baseFrameworkOpts
   } = opts;
-  // `enabled` is lifecycle state, never actor identity. Normalizing it here
-  // guarantees reconnect's enabled toggle targets the same framework entry,
-  // even when a consumer supplies a custom hash function.
+
   const frameworkOpts: CreateRivetKitOptions<Registry> = customHashFunction
     ? {
         ...baseFrameworkOpts,
         hashFunction: (actorOpts) => {
-          const { enabled: _enabled, ...identityOpts } = actorOpts;
+          const { enabled: _enabled, ...identityOpts } = actorOpts as AnyActorOptions;
           return customHashFunction(
-            identityOpts as ActorOptions<
-              Registry,
-              keyof ExtractActorsFromRegistry<Registry> & string
-            >,
+            identityOpts as Omit<ActorOptions<Registry, any>, "enabled">,
           );
         },
       }
     : baseFrameworkOpts;
-  // Strip the Svelte-only flag before handing opts to the framework core.
-  const inspector = enableInspector ? createConnectionInspector() : null;
+
+  const inspector: ConnectionInspector | null =
+    inspectorOption === true
+      ? createConnectionInspector()
+      : inspectorOption && typeof inspectorOption === "object"
+        ? inspectorOption
+        : null;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const framework = createVanillaRivetKit<Registry>(
+    client,
+    frameworkOpts,
+  ) as unknown as {
+    wrapperId: number;
+    getOrCreateActor: (actorOpts: any) => {
+      key: string;
+      diagnosticId: string;
+      mount: (overrideOpts?: AnyActorOptions) => ActorOwnerLease;
+      state: any;
+    };
+    wakeParked: () => void;
+    getPendingDisposals: () => Promise<void>[];
+    dispose: () => Promise<void>[];
+  };
+
   let inspectorOwnerSeq = 0;
   function nextInspectorOwnerId(): string {
     inspectorOwnerSeq += 1;
-    return `rivet-conn:${inspectorOwnerSeq}`;
+    return `rk_${framework.wrapperId}:o${inspectorOwnerSeq}`;
   }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { getOrCreateActor } = createVanillaRivetKit<Registry>(
-    client,
-    frameworkOpts,
-  ) as {
-    getOrCreateActor: (actorOpts: any) => {
-      key: string;
-      mount: () => () => void;
-      state: any;
-    };
-  };
 
-  // -------------------------------------------------------------------
-  // Action interceptor builder — creates a closure-based interceptor
-  // that captures $state variables for reactive action tracking.
-  //
-  // The interceptor is called by the recursive action proxy for every
-  // forwarded action call, providing: timeout, error capture to $state, loading
-  // tracking, and lifecycle callbacks — without manual wrapping.
-  // -------------------------------------------------------------------
+  let wrapperDisposed = false;
+  let disposePromise: Promise<void> | null = null;
+  const activeLeases = new Set<() => void>();
+  const retirementWaiters = new Set<() => void>();
 
-  // Note: buildInterceptor was inlined into createActorCoreState so the
-  // interceptor closes directly over the $state variables. Eliminates 6
-  // getter/setter function calls per action and lets us collapse the promise
-  // chain from .then().catch().finally() (3 ticks) into .then(ok, err) (1 tick).
-
-  // -------------------------------------------------------------------
-  // Shared actor core state — extracted from useActor and
-  // createReactiveActor to eliminate the ~200-line duplication of
-  // $state declarations, interceptor wiring, reactive getters,
-  // applyState, and whenConnected.
-  //
-  // Returns a publicState prototype object (getter-based) and internal
-  // helpers. Consumers use Object.create(core.publicState) to extend
-  // with lifecycle-specific methods (onEvent, mount, dispose).
-  // -------------------------------------------------------------------
-
-  /**
-   * Optional bridge from applyState into the opted-in connection inspector.
-   * `isActive` gates reports so a disposed / unmounted handle cannot
-   * re-register itself from a leftover derived subscription.
-   */
   type InspectorBridge = {
     inspector: ConnectionInspector;
     ownerId: string;
@@ -735,6 +864,7 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
 
   function createActorCoreState(
     actorActionDefaults: ActionDefaults | undefined,
+    initialEnabled: boolean,
     onConnectionChange?: (
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       prevConn: ActorConn<any> | null,
@@ -747,51 +877,73 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
     let _connection = $state.raw<ActorConn<any> | null>(null);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let _handle = $state.raw<ActorHandle<any> | null>(null);
-    let _connStatus = $state<ActorConnStatus>("idle" as ActorConnStatus);
+    let _connStatus = $state.raw<ActorConnStatus>("idle" as ActorConnStatus);
+    // Memoize boolean connectivity so non-connected status churn does not
+    // re-run downstream effects reading only `isConnected` (F19).
+    const _isConnected = $derived(_connStatus === "connected");
     let _error = $state.raw<Error | null>(null);
+    let _attemptError = $state.raw<Error | null>(null);
     let _lastError = $state.raw<Error | null>(null);
-    let _hasEverConnected = $state(false);
-    let _hash = $state("");
+    let _retryMode = $state.raw<RetryMode>("active");
+    let _parkReason = $state.raw<ParkReason | null>(null);
+    let _retryAfterUntilMs = $state.raw<number | null>(null);
+    let _hasEverConnected = $state.raw(false);
+    let _hash = $state.raw("");
 
-    // Action tracking state (active when actionDefaults is configured)
-    let _isMutating = $state(false);
-    let _pendingActions = $state(0);
+    // Action tracking state (active when actionDefaults is configured).
+    // Derive `_isMutating` lazily from `_pendingActions` so hot action calls
+    // perform one fewer reactive signal write on start and completion (F26).
+    let _pendingActions = $state.raw(0);
+    const _isMutating = $derived(_pendingActions > 0);
     let _lastActionError = $state.raw<Error | null>(null);
-    let _lastAction = $state<string | null>(null);
+    let _lastAction = $state.raw<string | null>(null);
 
-    // Non-reactive mirrors for action dispatch. Proxy-forwarded methods are
-    // often invoked from effects; reading these mirrors avoids subscribing the
-    // caller to connection/pending state while still keeping public getters
-    // reactive through the `$state` slots above.
+    // Non-reactive mirrors for imperative/effect hot paths.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let connectionValue: ActorConn<any> | null = null;
     let connStatusValue: ActorConnStatus = "idle" as ActorConnStatus;
+    let errorValue: Error | null = null;
+    let attemptErrorValue: Error | null = null;
+    let retryModeValue: RetryMode = "active";
+    let effectiveEnabledValue: boolean = initialEnabled;
     let hasEverConnectedValue = false;
     let hashValue = "";
     let pendingActionsValue = 0;
+    let lastActionErrorValue: Error | null = null;
+    let lastActionValue: string | null = null;
     let stateGeneration = 0;
-    const activeActionControllers = new Set<AbortController>();
+
+    const activeActionCancellers = new Set<() => void>();
+    // Reusable per-owner lifecycle AbortController (lazily allocated once per
+    // mount/epoch). Both default-proxy actions (without actionDefaults) and
+    // untimed intercepted actions share its `.signal` with zero per-call
+    // allocations so detach/identity-change/disposal still scrubs queued SDK
+    // ActionRequest frames on shared connecting sockets.
+    let lifecycleAbortController: AbortController | null = null;
+    function getLifecycleSignal(): AbortSignal {
+      if (lifecycleAbortController === null) {
+        lifecycleAbortController = new AbortController();
+      }
+      return lifecycleAbortController.signal;
+    }
     let actionInvocationSequence = 0;
     let latestActionInvocation = 0;
-    // Installed by createProxy. Action invokers are rebound only when the
-    // connection identity changes, keeping the per-call path branch-free.
     let updateProxyConnection:
-      ((connection: ActorConn<any> | null) => void) | undefined;
+      | ((connection: ActorConn<any> | null) => void)
+      | undefined;
 
-    // whenConnected callback set — fired by applyState when connected.
-    // Each callback accepts a boolean: true = connected, false = cancelled/disposed.
-    const _onConnectedCallbacks = new Set<(connected: boolean) => void>();
+    interface ConnectWaiter {
+      readonly settle: (connected: boolean) => void;
+      readonly failOnPark: boolean;
+    }
+    const _onConnectedCallbacks = new Set<ConnectWaiter>();
+    let parkWaiters = 0;
 
-    // Resolve action defaults: actor-level overrides client-level
     const resolvedDefaults = mergeActionDefaults(
       clientActionDefaults,
       actorActionDefaults,
     );
 
-    // Inlined interceptor — closes over $state variables directly, avoiding
-    // getter/setter dispatch per action invocation. The success path uses one
-    // `.then(onSuccess, onError)` while cleanup remains exception-safe when a
-    // consumer lifecycle callback throws.
     let interceptAction: ActionInterceptor | undefined;
     if (resolvedDefaults) {
       const defaults = resolvedDefaults;
@@ -802,164 +954,444 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
       const onSettled = defaults.onActionSettled;
       const throwMode = defaults.throwOnError;
       const throwIsFn = typeof throwMode === "function";
+      const timeoutByAction = defaults.timeoutByAction;
+      const defaultTimeoutMs =
+        typeof defaults.timeout === "number" &&
+        Number.isFinite(defaults.timeout) &&
+        defaults.timeout > 0
+          ? defaults.timeout
+          : 0;
+
+      const finishPending = (
+        actionGeneration: number,
+        timeoutId?: ReturnType<typeof setTimeout>,
+        controller?: AbortController,
+        callSettled?: boolean,
+        cleanupLifecycle?: () => void,
+      ): void => {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+        cleanupLifecycle?.();
+        if (controller && !callSettled) controller.abort();
+        if (actionGeneration !== stateGeneration) return;
+        const newPending = Math.max(0, pendingActionsValue - 1);
+        pendingActionsValue = newPending;
+        _pendingActions = newPending;
+      };
+
+      const settleFailureSync = (
+        actionName: string,
+        actionGeneration: number,
+        actionInvocation: number,
+        error: unknown,
+        timeoutId?: ReturnType<typeof setTimeout>,
+        controller?: AbortController,
+        callSettled?: boolean,
+        cleanupLifecycle?: () => void,
+      ): Promise<unknown> => {
+        const err = toError(error);
+        if (
+          actionGeneration === stateGeneration &&
+          actionInvocation === latestActionInvocation
+        ) {
+          lastActionErrorValue = err;
+          _lastActionError = err;
+        }
+        finishPending(
+          actionGeneration,
+          timeoutId,
+          controller,
+          callSettled,
+          cleanupLifecycle,
+        );
+        let callbackError = onError
+          ? runCallback2(onError, err, actionName, null)
+          : null;
+        callbackError = onSettled
+          ? runCallback1(onSettled, actionName, callbackError)
+          : callbackError;
+        const outcome = evaluateThrowPolicy(
+          throwMode,
+          throwIsFn,
+          err,
+          actionName,
+          callbackError,
+        );
+        return outcome.reject
+          ? Promise.reject(outcome.value)
+          : Promise.resolve(outcome.value);
+      };
+
+      const failGuard = (
+        actionName: string,
+        actionGeneration: number,
+        actionInvocation: number,
+      ): Promise<unknown> => {
+        const err = wrapperDisposed
+          ? actorDisposedError(actionName)
+          : connectionGuardError({
+              actionName,
+              connStatus: connStatusValue,
+              retryMode: retryModeValue,
+              effectiveEnabled: effectiveEnabledValue,
+              attemptError: attemptErrorValue,
+              error: errorValue,
+            });
+        if (
+          actionGeneration === stateGeneration &&
+          actionInvocation === latestActionInvocation
+        ) {
+          lastActionErrorValue = err;
+          _lastActionError = err;
+          if (lastActionValue !== actionName) {
+            lastActionValue = actionName;
+            _lastAction = actionName;
+          }
+        }
+        finishPending(actionGeneration);
+        let callbackError = onError
+          ? runCallback2(onError, err, actionName, null)
+          : null;
+        callbackError = onSettled
+          ? runCallback1(onSettled, actionName, callbackError)
+          : callbackError;
+        const outcome = evaluateThrowPolicy(
+          throwMode,
+          throwIsFn,
+          err,
+          actionName,
+          callbackError,
+        );
+        return outcome.reject
+          ? Promise.reject(outcome.value)
+          : Promise.resolve(outcome.value);
+      };
+
+      const finishActionSuccess = (
+        actionName: string,
+        actionGeneration: number,
+        actionInvocation: number,
+        result: unknown,
+        timeoutId: ReturnType<typeof setTimeout> | undefined,
+        controller: AbortController | undefined,
+        cleanupLifecycle: (() => void) | undefined,
+        resolve: (value: unknown) => void,
+        reject: (reason?: unknown) => void,
+      ): void => {
+        if (
+          lastActionErrorValue !== null &&
+          actionGeneration === stateGeneration &&
+          actionInvocation === latestActionInvocation
+        ) {
+          lastActionErrorValue = null;
+          _lastActionError = null;
+        }
+        finishPending(
+          actionGeneration,
+          timeoutId,
+          controller,
+          true,
+          cleanupLifecycle,
+        );
+        let callbackError = onSuccess
+          ? runCallback2(onSuccess, actionName, result, null)
+          : null;
+        callbackError = onSettled
+          ? runCallback1(onSettled, actionName, callbackError)
+          : callbackError;
+        if (callbackError) {
+          if (
+            actionGeneration === stateGeneration &&
+            actionInvocation === latestActionInvocation
+          ) {
+            lastActionErrorValue = callbackError;
+            _lastActionError = callbackError;
+          }
+          reject(callbackError);
+          return;
+        }
+        resolve(result);
+      };
+
+      const finishActionFailure = (
+        actionName: string,
+        actionGeneration: number,
+        actionInvocation: number,
+        error: unknown,
+        timeoutId: ReturnType<typeof setTimeout> | undefined,
+        controller: AbortController | undefined,
+        callSettled: boolean,
+        cleanupLifecycle: (() => void) | undefined,
+        resolve: (value: unknown) => void,
+        reject: (reason?: unknown) => void,
+      ): void => {
+        const err = toError(error);
+        if (
+          actionGeneration === stateGeneration &&
+          actionInvocation === latestActionInvocation
+        ) {
+          lastActionErrorValue = err;
+          _lastActionError = err;
+        }
+        finishPending(
+          actionGeneration,
+          timeoutId,
+          controller,
+          callSettled,
+          cleanupLifecycle,
+        );
+        let callbackError = onError
+          ? runCallback2(onError, err, actionName, null)
+          : null;
+        callbackError = onSettled
+          ? runCallback1(onSettled, actionName, callbackError)
+          : callbackError;
+        const outcome = evaluateThrowPolicy(
+          throwMode,
+          throwIsFn,
+          err,
+          actionName,
+          callbackError,
+        );
+        if (outcome.reject) reject(outcome.value);
+        else resolve(outcome.value);
+      };
+
+      const dispatchCall = (
+        actionName: string,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        args: any[],
+        invokeFallback: (...callArgs: unknown[]) => unknown,
+        actionGeneration: number,
+        actionInvocation: number,
+        hasTimeout: boolean,
+        timeoutMs: number,
+        deadline: number,
+      ): Promise<unknown> => {
+        if (wrapperDisposed) {
+          return failGuard(actionName, actionGeneration, actionInvocation);
+        }
+        if (hasTimeout && deadline <= Date.now()) {
+          return settleFailureSync(
+            actionName,
+            actionGeneration,
+            actionInvocation,
+            new Error(`Action "${actionName}" timed out after ${timeoutMs}ms`),
+          );
+        }
+
+        // Untimed actions reuse one lazily-allocated per-owner lifecycle signal
+        // (zero per-action AbortController allocation) so detach/disposal still
+        // scrubs queued SDK frames. Timed actions allocate a per-call controller
+        // linked to the lifecycle signal so timeout aborts only that call.
+        const lifecycleSignal = getLifecycleSignal();
+        let controller: AbortController | undefined;
+        let cleanupLifecycle: (() => void) | undefined;
+        let signal: AbortSignal;
+        if (hasTimeout) {
+          controller = new AbortController();
+          const onLifecycleAbort = (): void => {
+            controller!.abort();
+          };
+          if (lifecycleSignal.aborted) {
+            controller.abort();
+          } else {
+            lifecycleSignal.addEventListener("abort", onLifecycleAbort, {
+              once: true,
+            });
+            cleanupLifecycle = () => {
+              lifecycleSignal.removeEventListener("abort", onLifecycleAbort);
+            };
+          }
+          signal = controller.signal;
+        } else {
+          signal = lifecycleSignal;
+        }
+
+        let returned: unknown;
+        try {
+          const conn = connectionValue;
+          if (conn && typeof conn.action === "function") {
+            returned = conn.action({ name: actionName, args, signal });
+          } else {
+            returned = invokeFallback(...args);
+          }
+        } catch (error) {
+          return settleFailureSync(
+            actionName,
+            actionGeneration,
+            actionInvocation,
+            error,
+            undefined,
+            controller,
+            true,
+            cleanupLifecycle,
+          );
+        }
+
+        if (actionGeneration !== stateGeneration) {
+          Promise.resolve(returned).catch(() => {});
+          return settleFailureSync(
+            actionName,
+            actionGeneration,
+            actionInvocation,
+            new Error("Actor action cancelled"),
+            undefined,
+            controller,
+            false,
+            cleanupLifecycle,
+          );
+        }
+
+        return new Promise<unknown>((resolve, reject) => {
+          let settled = false;
+          let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
+          const cancel = (): void => {
+            if (settled) return;
+            settled = true;
+            activeActionCancellers.delete(cancel);
+            finishActionFailure(
+              actionName,
+              actionGeneration,
+              actionInvocation,
+              new Error("Actor action cancelled"),
+              timeoutId,
+              controller,
+              false,
+              cleanupLifecycle,
+              resolve,
+              reject,
+            );
+          };
+          activeActionCancellers.add(cancel);
+
+          if (hasTimeout) {
+            const remainingMs = Math.max(0, deadline - Date.now());
+            timeoutId = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              activeActionCancellers.delete(cancel);
+              finishActionFailure(
+                actionName,
+                actionGeneration,
+                actionInvocation,
+                new Error(
+                  `Action "${actionName}" timed out after ${timeoutMs}ms`,
+                ),
+                timeoutId,
+                controller,
+                false,
+                cleanupLifecycle,
+                resolve,
+                reject,
+              );
+            }, remainingMs);
+          }
+
+          Promise.resolve(returned).then(
+            (result) => {
+              if (settled) return;
+              settled = true;
+              activeActionCancellers.delete(cancel);
+              finishActionSuccess(
+                actionName,
+                actionGeneration,
+                actionInvocation,
+                result,
+                timeoutId,
+                controller,
+                cleanupLifecycle,
+                resolve,
+                reject,
+              );
+            },
+            (error) => {
+              if (settled) return;
+              settled = true;
+              activeActionCancellers.delete(cancel);
+              finishActionFailure(
+                actionName,
+                actionGeneration,
+                actionInvocation,
+                error,
+                timeoutId,
+                controller,
+                true,
+                cleanupLifecycle,
+                resolve,
+                reject,
+              );
+            },
+          );
+        });
+      };
 
       interceptAction = (
         actionName: string,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         args: any[],
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        call: (signal?: AbortSignal) => any,
+        invokeFallback: (...callArgs: unknown[]) => unknown,
       ) => {
         const actionGeneration = stateGeneration;
         const actionInvocation = ++actionInvocationSequence;
-        let actionController: AbortController | undefined;
         latestActionInvocation = actionInvocation;
-        const override = defaults.timeoutByAction?.[actionName];
+        const override = timeoutByAction ? timeoutByAction[actionName] : undefined;
         const timeoutMs =
           typeof override === "number" &&
           Number.isFinite(override) &&
           override > 0
             ? override
-            : (defaults.timeout ?? 0);
-        const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+            : defaultTimeoutMs;
+        const hasTimeout = timeoutMs > 0;
         const deadline = hasTimeout ? Date.now() + timeoutMs : 0;
-        const ownsLatestActionState = (): boolean =>
-          actionGeneration === stateGeneration &&
-          actionInvocation === latestActionInvocation;
-        const beginAction = (): Error | null => {
-          pendingActionsValue += 1;
-          _pendingActions = pendingActionsValue;
-          _isMutating = true;
+
+        pendingActionsValue += 1;
+        _pendingActions = pendingActionsValue;
+        if (lastActionValue !== actionName) {
+          lastActionValue = actionName;
           _lastAction = actionName;
-          return runCallback(
-            onStart ? () => onStart(actionName, args) : undefined,
-            null,
-          );
-        };
-
-        const toError = (error: unknown): Error =>
-          error instanceof Error ? error : new Error(String(error));
-
-        const runCallback = (
-          callback: (() => void) | undefined,
-          previousError: Error | null,
-        ): Error | null => {
-          if (!callback) return previousError;
-          try {
-            callback();
-            return previousError;
-          } catch (error) {
-            return previousError ?? toError(error);
+        }
+        if (onStart) {
+          const startError = runCallback2(onStart, actionName, args, null);
+          if (startError) {
+            if (
+              actionGeneration === stateGeneration &&
+              actionInvocation === latestActionInvocation
+            ) {
+              lastActionErrorValue = startError;
+              _lastActionError = startError;
+            }
+            finishPending(actionGeneration);
+            const callbackError = onSettled
+              ? runCallback1(onSettled, actionName, startError)
+              : startError;
+            return Promise.reject(callbackError);
           }
-        };
-
-        const finishPending = (
-          timeoutId?: ReturnType<typeof setTimeout>,
-        ): void => {
-          if (timeoutId !== undefined) clearTimeout(timeoutId);
-          if (actionController) {
-            activeActionControllers.delete(actionController);
-            actionController.abort();
-          }
-          // A disposed or identity-switched consumer owns a fresh state epoch;
-          // a late action from the previous actor must not mutate it.
-          if (actionGeneration !== stateGeneration) return;
-          const newPending = Math.max(0, pendingActionsValue - 1);
-          pendingActionsValue = newPending;
-          _pendingActions = newPending;
-          _isMutating = newPending > 0;
-        };
-
-        const rejectForCallbackOrPolicy = (
-          err: Error,
-          callbackError: Error | null,
-        ): Promise<undefined> => {
-          if (callbackError) return Promise.reject(callbackError);
-
-          let shouldThrow: boolean;
-          try {
-            shouldThrow = throwIsFn
-              ? (throwMode as (e: Error, n: string) => boolean)(err, actionName)
-              : throwMode === true;
-          } catch (error) {
-            return Promise.reject(toError(error));
-          }
-
-          return shouldThrow ? Promise.reject(err) : Promise.resolve(undefined);
-        };
-
-        const settleFailure = (
-          error: unknown,
-          timeoutId?: ReturnType<typeof setTimeout>,
-        ) => {
-          const err = toError(error);
-          if (ownsLatestActionState()) {
-            _lastActionError = err;
-          }
-          finishPending(timeoutId);
-          let callbackError = runCallback(
-            onError ? () => onError(err, actionName) : undefined,
-            null,
-          );
-          callbackError = runCallback(
-            onSettled ? () => onSettled(actionName) : undefined,
-            callbackError,
-          );
-          return rejectForCallbackOrPolicy(err, callbackError);
-        };
-
-        const failGuard = () => {
-          const notYet =
-            connStatusValue === "idle" || connStatusValue === "connecting";
-          const err = Object.assign(
-            new Error(
-              `Action "${actionName}" called while ${notYet ? "not yet connected" : "disconnected"}`,
-            ),
-            {
-              code: notYet ? "ACTOR_NOT_YET_CONNECTED" : "ACTOR_DISCONNECTED",
-              connStatus: connStatusValue,
-            },
-          );
-          if (ownsLatestActionState()) {
-            _lastActionError = err;
-            _lastAction = actionName;
-          }
-          finishPending();
-          let callbackError = runCallback(
-            onError ? () => onError(err, actionName) : undefined,
-            null,
-          );
-          callbackError = runCallback(
-            onSettled ? () => onSettled(actionName) : undefined,
-            callbackError,
-          );
-          return rejectForCallbackOrPolicy(err, callbackError);
-        };
-
-        const startError = beginAction();
-        if (startError) {
-          if (ownsLatestActionState()) {
-            _lastActionError = startError;
-          }
-          finishPending();
-          const callbackError = runCallback(
-            onSettled ? () => onSettled(actionName) : undefined,
-            startError,
-          );
-          return Promise.reject(callbackError);
         }
 
-        // Lost sockets fail immediately. A first-paint handshake
-        // (idle/connecting after token mint) waits, then dispatches —
-        // otherwise createDraft / setActiveContext die on ACTOR_NOT_YET_CONNECTED.
+        if (wrapperDisposed) {
+          return failGuard(actionName, actionGeneration, actionInvocation);
+        }
+
+        // Unified effectiveEnabled / retryMode action-guard admission (§3.2):
+        // Admit into waitForConnection ONLY when effectiveEnabled === true AND
+        // retryMode === "active" AND ((idle && attemptError == null) || connecting).
         if (guardOn && (!connectionValue || connStatusValue !== "connected")) {
-          const notYet =
-            connStatusValue === "idle" || connStatusValue === "connecting";
-          if (!notYet) return failGuard();
+          const canWait =
+            effectiveEnabledValue === true &&
+            retryModeValue === "active" &&
+            ((connStatusValue === "idle" && attemptErrorValue == null) ||
+              connStatusValue === "connecting");
+          if (!canWait) {
+            return failGuard(actionName, actionGeneration, actionInvocation);
+          }
           const waitMs = hasTimeout
             ? Math.min(Math.max(0, deadline - Date.now()), 30_000)
             : 30_000;
-          return whenConnected(waitMs).then((ok) => {
+          return waitForConnection(waitMs, true).then((ok) => {
+            if (wrapperDisposed) {
+              return failGuard(actionName, actionGeneration, actionInvocation);
+            }
             if (actionGeneration !== stateGeneration) {
               const err = Object.assign(
                 new Error(
@@ -967,135 +1399,48 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
                 ),
                 { code: "ACTOR_IDENTITY_CHANGED" },
               );
-              return settleFailure(err);
+              return settleFailureSync(
+                actionName,
+                actionGeneration,
+                actionInvocation,
+                err,
+              );
             }
             if (!ok || !connectionValue || connStatusValue !== "connected") {
-              return failGuard();
+              return failGuard(actionName, actionGeneration, actionInvocation);
             }
-            return dispatchCall();
+            return dispatchCall(
+              actionName,
+              args,
+              invokeFallback,
+              actionGeneration,
+              actionInvocation,
+              hasTimeout,
+              timeoutMs,
+              deadline,
+            );
           });
         }
 
-        return dispatchCall();
-
-        function dispatchCall(): Promise<unknown> {
-          if (hasTimeout && deadline <= Date.now()) {
-            return settleFailure(
-              new Error(
-                `Action "${actionName}" timed out after ${timeoutMs}ms`,
-              ),
-            );
-          }
-
-          let callPromise: Promise<unknown>;
-          try {
-            const controller = new AbortController();
-            actionController = controller;
-            activeActionControllers.add(controller);
-            const aborted = new Promise<never>((_, reject) => {
-              controller.signal.addEventListener(
-                "abort",
-                () => reject(new Error("Actor action cancelled")),
-                { once: true },
-              );
-            });
-            // Dispatch can synchronously dispose the consumer or throw.
-            // Register first; self-handle until the race owns the rejection.
-            void aborted.catch(() => {});
-            const returned = call(controller.signal);
-            callPromise = Promise.race([Promise.resolve(returned), aborted]);
-          } catch (error) {
-            return settleFailure(error);
-          }
-
-          // Manual race against timeout. This avoids both `Promise.race`
-          // (which adds an aggregator and at least one extra Promise
-          // allocation) and the unhandled-rejection suppression
-          // `callPromise.catch(noop)` that the race version needed for the
-          // case where the timeout wins. Direct .then on callPromise inside
-          // our deferred handles both resolution paths cleanly.
-          //
-          // We keep setTimeout registration EAGER (not behind a
-          // queueMicrotask) so vitest's `vi.useFakeTimers()` +
-          // `vi.advanceTimersByTime()` test pattern still works — the
-          // timer must be visible to fake-timer advancement at the call
-          // site, not on the next microtask.
-          let raced: Promise<unknown>;
-          let timeoutId: ReturnType<typeof setTimeout> | undefined;
-          if (hasTimeout) {
-            // Connection readiness and dispatch share one caller deadline.
-            // Time spent waiting for the initial socket is not granted again
-            // once the action reaches the wire.
-            const remainingMs = Math.max(0, deadline - Date.now());
-            raced = new Promise<unknown>((resolve, reject) => {
-              let settled = false;
-              timeoutId = setTimeout(() => {
-                if (settled) return;
-                settled = true;
-                reject(
-                  new Error(
-                    `Action "${actionName}" timed out after ${timeoutMs}ms`,
-                  ),
-                );
-              }, remainingMs);
-              callPromise.then(
-                (val) => {
-                  if (settled) return;
-                  settled = true;
-                  clearTimeout(timeoutId);
-                  resolve(val);
-                },
-                (err) => {
-                  if (settled) return;
-                  settled = true;
-                  clearTimeout(timeoutId);
-                  reject(err);
-                },
-              );
-            });
-          } else {
-            raced = callPromise;
-          }
-
-          // Single `.then(onSuccess, onError)` = 1 microtask tick. We inline the
-          // cleanup into both branches instead of using `.finally()` (which would
-          // chain another promise).
-          return raced.then(
-            (result) => {
-              if (ownsLatestActionState()) {
-                _lastActionError = null;
-              }
-              finishPending(timeoutId);
-              let callbackError = runCallback(
-                onSuccess ? () => onSuccess(actionName, result) : undefined,
-                null,
-              );
-              callbackError = runCallback(
-                onSettled ? () => onSettled(actionName) : undefined,
-                callbackError,
-              );
-              if (callbackError) {
-                if (ownsLatestActionState()) {
-                  _lastActionError = callbackError;
-                }
-                return Promise.reject(callbackError);
-              }
-              return result;
-            },
-            (error) => settleFailure(error, timeoutId),
-          );
-        }
+        return dispatchCall(
+          actionName,
+          args,
+          invokeFallback,
+          actionGeneration,
+          actionInvocation,
+          hasTimeout,
+          timeoutMs,
+          deadline,
+        );
       };
     }
 
-    // Whether anyone is watching for connection changes. `useActor` never
-    // passes one; `createReactiveActor` does for event-listener rebinding.
-    // Branching once here avoids reading `_connection` and calling the
-    // callback path on every subscribe push from useActor.
     const watchConnChange = onConnectionChange !== undefined;
 
     function syncInspector(): void {
-      if (!inspectorBridge || !inspectorBridge.isActive()) return;
+      if (!inspectorBridge || !inspectorBridge.isActive() || wrapperDisposed) {
+        return;
+      }
       const identity = inspectorBridge.getIdentity();
       const name = String(identity.name ?? "");
       if (!name) return;
@@ -1113,150 +1458,185 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
     function applyState(val: any): void {
       if (!val) return;
       const prevConn = connectionValue;
-      const nextConn = val.connection;
-      const nextStatus = val.connStatus;
-      const nextError = val.error;
+      const nextConn = val.connection ?? null;
+      const nextStatus: ActorConnStatus = val.connStatus;
+      const nextError: Error | null = val.error ?? null;
+      const nextAttemptError: Error | null =
+        "attemptError" in val
+          ? (val.attemptError ?? null)
+          : nextStatus === "connected"
+            ? null
+            : nextError;
+      const nextRetryMode: RetryMode =
+        val.retryMode ??
+        (nextStatus === "idle" && nextAttemptError != null
+          ? "backoff"
+          : "active");
+      const nextParkReason: ParkReason | null = val.parkReason ?? null;
+      const nextRetryAfterUntilMs: number | null =
+        typeof val.retryAfterUntilMs === "number"
+          ? val.retryAfterUntilMs
+          : null;
+      const nextEffectiveEnabled: boolean =
+        "effectiveEnabled" in val
+          ? Boolean(val.effectiveEnabled)
+          : val.opts?.enabled !== false;
 
       connectionValue = nextConn;
       connStatusValue = nextStatus;
+      errorValue = nextError;
+      attemptErrorValue = nextAttemptError;
+      retryModeValue = nextRetryMode;
+      effectiveEnabledValue = nextEffectiveEnabled;
+
       _connection = nextConn;
-      _handle = val.handle;
+      _handle = val.handle ?? null;
       _connStatus = nextStatus;
       _error = nextError;
+      _attemptError = nextAttemptError;
+      _retryMode = nextRetryMode;
+      _parkReason = nextParkReason;
+      _retryAfterUntilMs = nextRetryAfterUntilMs;
 
       if (prevConn !== nextConn) {
         updateProxyConnection?.(nextConn);
       }
 
-      // Only write `_lastError` when we actually have a new error to record.
-      // Saves a read-modify-write on every state push where val.error is null,
-      // which is the common case once a connection is healthy.
       if (nextError != null) _lastError = nextError;
 
-      // `_hasEverConnected` is a monotonic latch — once true, never reverts.
-      // Skipping the read+coalesce after the first connection means later
-      // reconnects don't keep re-triggering the $state setter.
       if (!hasEverConnectedValue && nextStatus === "connected") {
         hasEverConnectedValue = true;
         _hasEverConnected = true;
       }
 
-      // Skip the `?? ""` allocation when hash is already a string.
       hashValue = val.hash != null ? val.hash : "";
       _hash = hashValue;
 
-      // Notify connection change listeners (used by createReactiveActor
-      // to rebind event listeners on reconnect). Gated by `watchConnChange`
-      // so the `useActor` path avoids the branch + identity compare on
-      // every push.
       if (watchConnChange && prevConn !== nextConn) {
         onConnectionChange!(prevConn, nextConn);
       }
 
-      // Resolve pending whenConnected promises.
-      // Snapshot first: a callback may synchronously call whenConnected(),
-      // re-adding to the set. Clearing before iteration prevents the new
-      // entry from being lost.
-      if (nextStatus === "connected" && _onConnectedCallbacks.size > 0) {
-        const snapshot = [..._onConnectedCallbacks];
-        _onConnectedCallbacks.clear();
-        for (const cb of snapshot) cb(true);
+      // Settle pending whenConnected / action-guard waiters.
+      if (_onConnectedCallbacks.size > 0) {
+        if (nextStatus === "connected") {
+          const snapshot = [..._onConnectedCallbacks];
+          _onConnectedCallbacks.clear();
+          for (const waiter of snapshot) waiter.settle(true);
+        } else if (
+          parkWaiters > 0 &&
+          (!nextEffectiveEnabled ||
+            nextRetryMode === "backoff" ||
+            nextRetryMode === "stopped")
+        ) {
+          for (const waiter of [..._onConnectedCallbacks]) {
+            if (waiter.failOnPark) waiter.settle(false);
+          }
+        }
       }
 
       syncInspector();
     }
 
-    /**
-     * Promise-based ready signal. Resolves to `true` when the actor
-     * connects, or `false` if the timeout elapses first.
-     *
-     * Resolves immediately if already connected.
-     */
     function whenConnected(timeout = 30_000): Promise<boolean> {
+      return waitForConnection(timeout, false);
+    }
+
+    function waitForConnection(
+      timeout: number,
+      failOnPark: boolean,
+    ): Promise<boolean> {
+      if (!BROWSER || wrapperDisposed) return Promise.resolve(false);
       if (connStatusValue === "connected") return Promise.resolve(true);
 
       return new Promise<boolean>((resolve) => {
         let settled = false;
+        // eslint-disable-next-line prefer-const
+        let timeoutId: ReturnType<typeof setTimeout>;
+        const onWrapperRetire = () => finish(false);
 
-        const cb = (connected: boolean) => {
+        const finish = (connected: boolean): void => {
           if (settled) return;
           settled = true;
           clearTimeout(timeoutId);
-          _onConnectedCallbacks.delete(cb);
+          _onConnectedCallbacks.delete(waiter);
+          retirementWaiters.delete(onWrapperRetire);
+          if (failOnPark) parkWaiters -= 1;
           resolve(connected);
         };
+        const waiter: ConnectWaiter = { settle: finish, failOnPark };
 
-        _onConnectedCallbacks.add(cb);
+        _onConnectedCallbacks.add(waiter);
+        retirementWaiters.add(onWrapperRetire);
+        if (failOnPark) parkWaiters += 1;
 
-        const timeoutId = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          _onConnectedCallbacks.delete(cb);
-          resolve(false);
-        }, timeout);
+        timeoutId = setTimeout(() => finish(false), timeout);
       });
     }
 
-    /**
-     * Cancel all pending whenConnected promises, resolving each with `false`.
-     * Called during dispose() / effect cleanup to prevent leaked timers.
-     */
     function cancelPendingConnections(): void {
       if (_onConnectedCallbacks.size === 0) return;
       const snapshot = [..._onConnectedCallbacks];
       _onConnectedCallbacks.clear();
-      for (const cb of snapshot) cb(false);
+      for (const waiter of snapshot) waiter.settle(false);
     }
 
-    /** Detach this consumer from the last framework state snapshot. */
     function detach(): void {
       const prevConn = connectionValue;
       stateGeneration += 1;
-      for (const controller of activeActionControllers) controller.abort();
-      activeActionControllers.clear();
+      const prevLifecycle = lifecycleAbortController;
+      lifecycleAbortController = null;
+      if (prevLifecycle && !prevLifecycle.signal.aborted) {
+        prevLifecycle.abort();
+      }
+      const inFlight = [...activeActionCancellers];
+      activeActionCancellers.clear();
+      for (const cancel of inFlight) {
+        cancel();
+      }
       connectionValue = null;
       connStatusValue = "idle" as ActorConnStatus;
+      errorValue = null;
+      attemptErrorValue = null;
+      retryModeValue = "active";
+      effectiveEnabledValue = initialEnabled;
       hasEverConnectedValue = false;
       hashValue = "";
       pendingActionsValue = 0;
+      lastActionErrorValue = null;
+      lastActionValue = null;
+
       _connection = null;
       _handle = null;
       _connStatus = "idle" as ActorConnStatus;
       _error = null;
+      _attemptError = null;
       _lastError = null;
+      _retryMode = "active";
+      _parkReason = null;
+      _retryAfterUntilMs = null;
       _hasEverConnected = false;
       _hash = "";
       _pendingActions = 0;
-      _isMutating = false;
       _lastActionError = null;
       _lastAction = null;
+
       updateProxyConnection?.(null);
       if (watchConnChange && prevConn) {
         onConnectionChange!(prevConn, null);
       }
     }
 
-    // Stable, per-actor references to the two state-mutating helpers.
-    // Hoisted out of `publicState` so the proxy.get switch can return them
-    // without re-binding on every read.
     function resetActionState(): void {
+      lastActionErrorValue = null;
+      lastActionValue = null;
       _lastActionError = null;
       _lastAction = null;
     }
 
-    // Inline proxy factory — closes over every `$state` slot directly, so
-    // each `actor.someProp` read becomes a single switch jump + signal read.
-    // This collapses three former dispatch hops (proxy.get → target[prop] →
-    // prototype getter call → $state read) into one. `inner` only carries
-    // consumer-specific own props (`mount`, `dispose`, `onEvent`).
     function createProxy<T extends object>(
       inner: T,
       ownKnownProps: ReadonlySet<string>,
     ): T {
-      // Action proxies are stable for the life of this consumer, matching the
-      // stable mutation/send functions exposed by mature Svelte adapters. Each
-      // proxy is rebound when connection identity changes, so destructured
-      // handlers survive reconnects without a per-call identity comparison.
       const cachedMethods = new Map<string, unknown>();
       const connectionBinders = new Set<
         (connection: ActorConn<any> | null) => void
@@ -1301,44 +1681,55 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
         bindConnection(connectionValue);
 
         const invokeCurrent = (...args: unknown[]): unknown => {
-          const invoke = resolvedInvoke;
-          if (!invoke) {
-            const notYet =
-              connStatusValue === "idle" || connStatusValue === "connecting";
-            if (connectionValue) {
+          if (wrapperDisposed) {
+            return Promise.reject(actorDisposedError(actionName));
+          }
+          const conn = connectionValue;
+          if (!conn) {
+            return Promise.reject(
+              connectionGuardError({
+                actionName,
+                connStatus: connStatusValue,
+                retryMode: retryModeValue,
+                effectiveEnabled: effectiveEnabledValue,
+                attemptError: attemptErrorValue,
+                error: errorValue,
+              }),
+            );
+          }
+
+          if (typeof conn.action === "function") {
+            // Preserve TypeError when a pre-mount action reference resolves to
+            // an explicit non-function own property on a mock connection.
+            if (
+              resolvedInvoke === null &&
+              path.length === 1 &&
+              path[0]! in conn
+            ) {
               return Promise.reject(
                 new TypeError(`Actor action "${actionName}" is not callable`),
               );
             }
+            return conn.action({
+              name: actionName,
+              args,
+              signal: getLifecycleSignal(),
+            });
+          }
+
+          const invoke = resolvedInvoke;
+          if (!invoke) {
             return Promise.reject(
-              Object.assign(
-                new Error(
-                  `Action "${actionName}" called while ${notYet ? "not yet connected" : "disconnected"}`,
-                ),
-                {
-                  code: notYet
-                    ? "ACTOR_NOT_YET_CONNECTED"
-                    : "ACTOR_DISCONNECTED",
-                  connStatus: connStatusValue,
-                },
-              ),
+              new TypeError(`Actor action "${actionName}" is not callable`),
             );
           }
 
-          // Rivet nested-action functions are Proxies: direct invocation is
-          // required because `.apply` itself is interpreted as another path.
           return invoke(...args);
         };
 
         const callable = interceptAction
           ? (...args: unknown[]): unknown =>
-              interceptAction(actionName, args, (signal) => {
-                const conn = connectionValue;
-                if (conn && typeof conn.action === "function") {
-                  return conn.action({ name: actionName, args, signal });
-                }
-                return invokeCurrent(...args);
-              })
+              interceptAction(actionName, args, invokeCurrent)
           : invokeCurrent;
 
         const actionProxy = new Proxy(callable, {
@@ -1346,7 +1737,6 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
             if (typeof prop !== "string") {
               return Reflect.get(target, prop, receiver);
             }
-            // Match Rivet's own proxy and avoid Promise/await assimilation.
             if (prop === "then") return undefined;
             const nestedName = `${actionName}.${prop}`;
             return getActionProxy([...path, prop], nestedName);
@@ -1362,24 +1752,29 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
             return Reflect.get(target, prop, receiver);
           }
 
-          // Hot path: inline reactive state reads. Order roughly matches
-          // observed access frequency — connStatus/isConnected/connection
-          // dominate template re-reads.
           switch (prop) {
             case "then":
               return undefined;
             case "connStatus":
               return _connStatus;
             case "isConnected":
-              return _connStatus === "connected";
+              return _isConnected;
             case "connection":
               return _connection;
             case "isMutating":
               return _isMutating;
             case "error":
               return _error;
+            case "attemptError":
+              return _attemptError;
             case "lastError":
               return _lastError;
+            case "retryMode":
+              return _retryMode;
+            case "parkReason":
+              return _parkReason;
+            case "retryAfterUntilMs":
+              return _retryAfterUntilMs;
             case "handle":
               return _handle;
             case "hasEverConnected":
@@ -1398,13 +1793,24 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
               return whenConnected;
           }
 
-          // Consumer-specific own props (mount/dispose/onEvent)
           if (ownKnownProps.has(prop)) {
             return (target as Record<string, unknown>)[prop];
           }
 
           const cachedAction = cachedMethods.get(prop);
           if (cachedAction !== undefined) return cachedAction;
+
+          if (prop === "dispose") return undefined;
+          if (RAW_CONNECTION_MEMBERS.has(prop)) {
+            const conn = connectionValue;
+            return conn
+              ? (conn as unknown as Record<string, unknown>)[prop]
+              : undefined;
+          }
+          if (prop === "toJSON") return undefined;
+          if (OBJECT_PROTOTYPE_MEMBERS.has(prop)) {
+            return Reflect.get(target, prop, receiver);
+          }
 
           const conn = connectionValue;
           if (conn) {
@@ -1422,98 +1828,224 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
       cancelPendingConnections,
       detach,
       getConnection: () => _connection,
+      getConnectionRaw: () => connectionValue,
       createProxy,
     };
   }
 
   // -------------------------------------------------------------------
-  // useActor — component-scoped, $effect-managed lifecycle
-  //
-  // Accepts static options or a MaybeGetter thunk for reactive args.
-  // Returns a Proxy that forwards unknown props to the actor connection,
-  // giving flat access to actor methods (e.g. actor.sendMessage()).
-  //
-  // When actionDefaults is provided (at actor or client level), every
-  // proxied action call is wrapped with the interceptor for timeout,
-  // error capture, and reactive loading state.
+  // Shared event listener binding helper (receiver-preserving)
+  // -------------------------------------------------------------------
+
+  type EventListenerRecord = {
+    event: string;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    handler: (...args: any[]) => void;
+    unsubscribe?: () => void;
+  };
+
+  function bindEventOnConn(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    conn: ActorConn<any>,
+    eventName: string,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    handler: (...args: any[]) => void,
+  ): () => void {
+    return (
+      conn as unknown as {
+        on: (e: string, h: (...args: unknown[]) => void) => () => void;
+      }
+    ).on(eventName, handler);
+  }
+
+  function rebindListeners(
+    listeners: Set<EventListenerRecord>,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    newConn: ActorConn<any> | null,
+  ): void {
+    for (const listener of listeners) {
+      if (listener.unsubscribe) listener.unsubscribe();
+      listener.unsubscribe = undefined;
+      if (newConn) {
+        listener.unsubscribe = bindEventOnConn(
+          newConn,
+          listener.event,
+          listener.handler,
+        );
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------
+  // useActor — component-scoped, separated reactive refresh + teardown (F18)
   // -------------------------------------------------------------------
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   function useActor(optsOrGetter: MaybeGetter<any>): any {
-    // Resolve action defaults from the initial options (not reactive —
-    // actionDefaults are structural config, not per-render state).
-    const initialOpts = extract(optsOrGetter);
+    const initialOpts = untrack(() => extract(optsOrGetter));
     const inspectorOwnerId = inspector ? nextInspectorOwnerId() : "";
     const identity = {
       name: String(initialOpts?.name ?? ""),
-      key: (initialOpts?.key ?? []) as string | string[],
+      key:
+        initialOpts?.actorId != null && initialOpts.actorId !== ""
+          ? [String(initialOpts.actorId)]
+          : ((initialOpts?.key ?? []) as string | string[]),
     };
+
+    const _eventListeners = new Set<EventListenerRecord>();
+    let destroyed = false;
+
+    interface UseActorLease {
+      readonly frameworkKey: string;
+      updateOwner(nextOpts: AnyActorOptions): void;
+      reconnect(): void;
+      release(): void;
+    }
+
+    let activeLease: UseActorLease | null = null;
+
     const core = createActorCoreState(
       initialOpts?.actionDefaults,
-      undefined,
+      initialOpts?.enabled ?? true,
+      (_prevConn, newConn) => rebindListeners(_eventListeners, newConn),
       inspector
         ? {
             inspector,
             ownerId: inspectorOwnerId,
             getIdentity: () => identity,
-            isActive: () => true,
+            isActive: () =>
+              activeLease !== null && !destroyed && !wrapperDisposed,
           }
         : null,
     );
-    let activeFrameworkKey: string | null = null;
-    let lifecycleRevision = 0;
 
-    $effect(() => {
-      const actorOpts = extract(optsOrGetter);
-      identity.name = String(actorOpts?.name ?? "");
-      identity.key = (actorOpts?.key ?? []) as string | string[];
+    function snapshotTracked(): AnyActorOptions {
+      const raw = extract(optsOrGetter);
+      if (!raw) return { name: "" };
+      return {
+        name: raw.name,
+        key: raw.key !== undefined ? readReactiveValue(raw.key) : undefined,
+        actorId: raw.actorId,
+        params:
+          raw.params !== undefined ? readReactiveValue(raw.params) : undefined,
+        getParams: raw.getParams,
+        createInRegion: raw.createInRegion,
+        createWithInput:
+          raw.createWithInput !== undefined
+            ? readReactiveValue(raw.createWithInput)
+            : undefined,
+        enabled: raw.enabled,
+        noCreate: raw.noCreate,
+        onConnectionError: raw.onConnectionError,
+      };
+    }
 
-      // Strip actionDefaults before passing to the framework core
-      // (it doesn't know about our Svelte-specific extension)
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const { actionDefaults: _ad, ...baseOpts } = actorOpts ?? {};
-
+    function acquireLease(baseOpts: AnyActorOptions): UseActorLease | null {
+      if (wrapperDisposed || destroyed) return null;
       const {
-        key: nextFrameworkKey,
+        key: frameworkKey,
         mount,
         state: derived,
-      } = getOrCreateActor(baseOpts);
-      const unmount = mount();
-
-      // Effect teardowns run both before a dependency refresh and on final
-      // destruction. Defer final detachment by one microtask so a replacement
-      // effect body can compare framework identity first. Same-hash option
-      // refreshes retain action waiters and state; only a true actor identity
-      // change starts a fresh state generation.
-      lifecycleRevision += 1;
-      if (
-        activeFrameworkKey !== null &&
-        activeFrameworkKey !== nextFrameworkKey
-      ) {
+      } = framework.getOrCreateActor(baseOpts);
+      const ownerLease = mount(baseOpts);
+      if (wrapperDisposed || destroyed) {
+        ownerLease.unmount();
         core.cancelPendingConnections();
         core.detach();
         inspector?.unregister(inspectorOwnerId);
+        return null;
       }
-      activeFrameworkKey = nextFrameworkKey;
+      let released = false;
 
-      core.applyState(derived.state);
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const unsub = derived.subscribe(({ currentVal }: { currentVal: any }) =>
-        core.applyState(currentVal),
+      const unsubscribeDerived = derived.subscribe(
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ({ currentVal }: { currentVal: any }) => {
+          if (released || destroyed || wrapperDisposed) return;
+          core.applyState(currentVal);
+        },
       );
 
-      return () => {
-        unsub();
-        unmount();
-        const cleanupRevision = ++lifecycleRevision;
-        queueMicrotask(() => {
-          if (cleanupRevision !== lifecycleRevision) return;
-          activeFrameworkKey = null;
+      const release = (): void => {
+        if (released) return;
+        released = true;
+        activeLeases.delete(retireLease);
+        unsubscribeDerived();
+        ownerLease.unmount();
+      };
+
+      const retireLease = (): void => {
+        if (activeLease === lease) activeLease = null;
+        release();
+        core.cancelPendingConnections();
+        core.detach();
+        inspector?.unregister(inspectorOwnerId);
+      };
+
+      const lease: UseActorLease = {
+        frameworkKey,
+        updateOwner(nextOpts: AnyActorOptions): void {
+          if (released || destroyed || wrapperDisposed) return;
+          ownerLease.updateOwner(nextOpts);
+        },
+        reconnect(): void {
+          if (released || destroyed || wrapperDisposed) return;
+          ownerLease.reconnect();
+        },
+        release,
+      };
+
+      activeLease = lease;
+      activeLeases.add(retireLease);
+      core.applyState(derived.state);
+      return lease;
+    }
+
+    // Reactive refresh effect: reads tracked inputs, then updates or replaces
+    // the lease inside untrack() without returning a cleanup (no 1->0->1 dip
+    // on same-key option refreshes).
+    $effect(() => {
+      const snap = snapshotTracked();
+      untrack(() => {
+        if (wrapperDisposed || destroyed) return;
+        identity.name = String(snap.name ?? "");
+        identity.key =
+          snap.actorId != null && snap.actorId !== ""
+            ? [snap.actorId]
+            : ((snap.key ?? []) as string | string[]);
+
+        const probe = framework.getOrCreateActor(snap);
+        if (activeLease && activeLease.frameworkKey === probe.key) {
+          activeLease.updateOwner(snap);
+          return;
+        }
+
+        if (activeLease) {
+          activeLease.release();
+          activeLease = null;
           core.cancelPendingConnections();
           core.detach();
           inspector?.unregister(inspectorOwnerId);
-        });
+        }
+
+        acquireLease(snap);
+        core.syncInspector();
+      });
+    });
+
+    // Zero-dependency component-lifetime teardown effect: runs once on destroy.
+    $effect(() => {
+      return () => {
+        destroyed = true;
+        activeLease?.release();
+        activeLease = null;
+        core.cancelPendingConnections();
+        core.detach();
+        inspector?.unregister(inspectorOwnerId);
+        for (const listener of _eventListeners) {
+          if (listener.unsubscribe) listener.unsubscribe();
+          listener.unsubscribe = undefined;
+        }
+        _eventListeners.clear();
       };
     });
 
@@ -1521,18 +2053,32 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
     function onEvent(
       eventName: string,
       handler: (...args: any[]) => void,
-    ): void {
-      $effect(() => {
-        const conn = core.getConnection();
-        if (!conn) return;
-        return conn.on(eventName, handler);
-      });
+    ): () => void {
+      const listener: EventListenerRecord = { event: eventName, handler };
+      if (!destroyed && !wrapperDisposed) {
+        const conn = core.getConnectionRaw();
+        if (conn) {
+          listener.unsubscribe = bindEventOnConn(conn, eventName, handler);
+        }
+        _eventListeners.add(listener);
+      }
+
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        if (listener.unsubscribe) listener.unsubscribe();
+        listener.unsubscribe = undefined;
+        _eventListeners.delete(listener);
+      };
     }
 
-    // Reactive state is served by core.createProxy's inline switch, so the
-    // inner object only carries the consumer-owned `onEvent` method.
-    const inner = { onEvent };
+    function reconnect(): void {
+      if (destroyed || wrapperDisposed) return;
+      activeLease?.reconnect();
+    }
 
+    const inner = { onEvent, reconnect };
     return core.createProxy<object>(inner, USE_ACTOR_OWN_PROPS);
   }
 
@@ -1540,12 +2086,6 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
   // warmUp — fire-and-forget actor warm-up via resolve()
   // -------------------------------------------------------------------
 
-  /**
-   * Set of actor hashes whose resolve request is currently in flight.
-   * Keyed by a length-prefixed actor identity tuple so compound keys containing
-   * separators cannot suppress unrelated warm-ups. Completed requests leave
-   * the set so a later hover can wake an actor that has since gone back to sleep.
-   */
   const _warming = new Set<string>();
   const _warmInputRefs = new WeakMap<object, number>();
   let _warmInputRefSeq = 0;
@@ -1555,8 +2095,7 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
       const serialized = JSON.stringify(value);
       if (serialized !== undefined) return `json:${serialized}`;
     } catch {
-      // Cyclic and BigInt-containing values may still be valid for Rivet's
-      // encoder; fall through to an identity-safe, non-throwing hash.
+      // Cyclic and BigInt-containing values fall back to an identity-safe hash.
     }
 
     if (
@@ -1596,7 +2135,7 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
   }
 
   function warmUp(opts: WarmUpActorOptions): void {
-    if (!BROWSER) return;
+    if (!BROWSER || wrapperDisposed) return;
 
     const keyArray = Array.isArray(opts.key) ? opts.key : [opts.key];
     let hash: string | undefined;
@@ -1632,114 +2171,142 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
         () => _warming.delete(hash!),
       );
     } catch {
-      // Warm-up is deliberately best-effort: hashing, accessor construction,
-      // and resolve may all fail synchronously without affecting navigation.
       if (hash !== undefined) _warming.delete(hash);
     }
   }
 
   // -------------------------------------------------------------------
   // createReactiveActor — manual lifecycle, Proxy-forwarded methods
-  //
-  // When actionDefaults is provided (at actor or client level), every
-  // proxied action call is wrapped with the interceptor for timeout,
-  // error capture, and reactive loading state.
   // -------------------------------------------------------------------
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   function createReactiveActor(actorOpts: any): any {
-    const _eventListeners = new Set<{
-      event: string;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      handler: (...args: any[]) => void;
-      unsubscribe?: () => void;
-    }>();
+    const _eventListeners = new Set<EventListenerRecord>();
 
-    // Strip actionDefaults before passing to framework-base
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { actionDefaults: _ad, ...baseOpts } = actorOpts ?? {};
-    let frameworkMount: (() => () => void) | null = null;
+    let frameworkMount: ((overrideOpts?: AnyActorOptions) => ActorOwnerLease) | null =
+      null;
     let unsubscribeDerived: (() => void) | null = null;
+    let disposeEpoch = 0;
     const activeUnmounts = new Set<() => void>();
+    const activeOwnerLeases = new Set<ActorOwnerLease>();
     const inspectorOwnerId = inspector ? nextInspectorOwnerId() : "";
 
-    // Create core state with connection-change callback for event rebinding
     const core = createActorCoreState(
       actorOpts?.actionDefaults,
-      (_prevConn, newConn) => {
-        for (const listener of _eventListeners) {
-          if (listener.unsubscribe) listener.unsubscribe();
-          listener.unsubscribe = undefined;
-          if (newConn) {
-            listener.unsubscribe = newConn.on(listener.event, listener.handler);
-          }
-        }
-      },
+      baseOpts.enabled ?? true,
+      (_prevConn, newConn) => rebindListeners(_eventListeners, newConn),
       inspector
         ? {
             inspector,
             ownerId: inspectorOwnerId,
             getIdentity: () => ({
               name: String(actorOpts?.name ?? ""),
-              key: (actorOpts?.key ?? []) as string | string[],
+              key:
+                actorOpts?.actorId != null && actorOpts.actorId !== ""
+                  ? [String(actorOpts.actorId)]
+                  : ((actorOpts?.key ?? []) as string | string[]),
             }),
-            isActive: () => activeUnmounts.size > 0,
+            isActive: () => activeUnmounts.size > 0 && !wrapperDisposed,
           }
         : null,
     );
 
     function ensureFrameworkActor(): void {
       if (frameworkMount) return;
-      const { mount, state: derived } = getOrCreateActor(baseOpts);
+      const subEpoch = disposeEpoch;
+      const { mount, state: derived } = framework.getOrCreateActor(baseOpts);
+      if (wrapperDisposed || disposeEpoch !== subEpoch) return;
       frameworkMount = mount;
       core.applyState(derived.state);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       unsubscribeDerived = derived.subscribe(
-        ({ currentVal }: { currentVal: any }) => core.applyState(currentVal),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ({ currentVal }: { currentVal: any }) => {
+          if (wrapperDisposed || disposeEpoch !== subEpoch) return;
+          core.applyState(currentVal);
+        },
       );
     }
 
-    // Reactive state is served by core.createProxy's inline switch, so the
-    // inner object only carries the consumer-owned lifecycle methods.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const inner: Record<string, any> = {};
-
-    inner.mount = () => {
-      if (DEV && !BROWSER) {
-        console.warn(
-          "[@rivetkit/svelte] createReactiveActor.mount() called during SSR. " +
-            "Mount should only be called in browser lifecycle (onMount, $effect, etc.).",
-        );
-      }
-      ensureFrameworkActor();
-      const frameworkUnmount = frameworkMount!();
-      let called = false;
-      const release = () => {
-        if (called) return;
-        called = true;
-        activeUnmounts.delete(release);
-        frameworkUnmount();
-        if (activeUnmounts.size === 0) {
-          inspector?.unregister(inspectorOwnerId);
-        }
-      };
-      activeUnmounts.add(release);
-      // First applyState runs inside ensureFrameworkActor before this
-      // handle is marked active. Sync now that the mount ref exists.
-      core.syncInspector();
-      return release;
-    };
-
-    inner.dispose = () => {
-      const unmounts = [...activeUnmounts];
-      activeUnmounts.clear();
-      for (const unmount of unmounts) unmount();
+    function detachFrameworkSubscription(): void {
       unsubscribeDerived?.();
       unsubscribeDerived = null;
       frameworkMount = null;
       core.cancelPendingConnections();
       core.detach();
       inspector?.unregister(inspectorOwnerId);
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const inner: Record<string, any> = {};
+
+    inner.mount = () => {
+      if (!BROWSER) {
+        if (DEV) {
+          console.warn(
+            "[@rivetkit/svelte] createReactiveActor.mount() called during SSR. " +
+              "Mount should only be called in browser lifecycle (onMount, $effect, etc.).",
+          );
+        }
+        return () => {};
+      }
+      if (wrapperDisposed) {
+        return () => {};
+      }
+
+      const mountEpoch = disposeEpoch;
+      ensureFrameworkActor();
+      if (wrapperDisposed || disposeEpoch !== mountEpoch || !frameworkMount) {
+        if (activeUnmounts.size === 0) {
+          detachFrameworkSubscription();
+        }
+        return () => {};
+      }
+      const ownerLease = frameworkMount(baseOpts);
+      let called = false;
+      const release = () => {
+        if (called) return;
+        called = true;
+        activeUnmounts.delete(release);
+        activeOwnerLeases.delete(ownerLease);
+        activeLeases.delete(release);
+        ownerLease.unmount();
+        // F3 handle-boundary cleanup: release derived subscription, clear
+        // frameworkMount, cancel waiters, detach core, and unregister inspector
+        // while preserving _eventListeners for a future remount!
+        if (activeUnmounts.size === 0) {
+          detachFrameworkSubscription();
+        }
+      };
+      // Guard synchronous re-entrant disposal from first `getParams()` /
+      // `connect()` before `release` was registered in `activeUnmounts`.
+      if (wrapperDisposed || disposeEpoch !== mountEpoch) {
+        release();
+        return () => {};
+      }
+      activeUnmounts.add(release);
+      activeOwnerLeases.add(ownerLease);
+      activeLeases.add(release);
+      // Re-sync after mount() in case mount() synchronously dialed or changed
+      // effectiveEnabled before this lease was added to activeUnmounts.
+      core.syncInspector();
+      return release;
+    };
+
+    inner.dispose = () => {
+      disposeEpoch += 1;
+      const unmounts = [...activeUnmounts];
+      activeUnmounts.clear();
+      for (const unmount of unmounts) unmount();
+      // Ensure detachment even if dispose() is called without prior mount().
+      if (frameworkMount !== null || unsubscribeDerived !== null) {
+        detachFrameworkSubscription();
+      } else {
+        core.cancelPendingConnections();
+        core.detach();
+        inspector?.unregister(inspectorOwnerId);
+      }
       for (const listener of _eventListeners) {
         if (listener.unsubscribe) listener.unsubscribe();
         listener.unsubscribe = undefined;
@@ -1748,28 +2315,13 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
     };
 
     inner.reconnect = (): void => {
-      // Nothing mounted yet → the first mount() will open a fresh connection
-      // anyway, so there is nothing to replace.
-      if (!frameworkMount) return;
-
-      // Force framework-base to drop the current (possibly zombie) connection and
-      // build a brand-new one through its own enabled→disabled→enabled machinery.
-      // Disabling makes framework-base's effect call `connection.dispose()` and
-      // reset the actor to "idle"; re-enabling re-creates from "idle". The hash
-      // ignores `enabled`, so both calls target the SAME actor entry.
-      //
-      // Ordering: framework-base defers each opts change with `queueMicrotask`,
-      // and its `commitState` flushes state writes SYNCHRONOUSLY to entry
-      // state + listeners — so by the time the re-enable microtask runs, the
-      // disable has fully propagated (connection disposed, status "idle").
-      // queueMicrotask FIFO — not timer ordering — is what guarantees the
-      // re-enable observes "idle" and triggers create().
-      getOrCreateActor({ ...baseOpts, enabled: false });
-      queueMicrotask(() => {
-        // Skip if the handle was disposed while the disable was in flight.
-        if (!frameworkMount) return;
-        getOrCreateActor({ ...baseOpts, enabled: true });
-      });
+      if (wrapperDisposed || activeOwnerLeases.size === 0) return;
+      // Delegate directly to the latest live owner lease (F7).
+      let latestLease: ActorOwnerLease | undefined;
+      for (const lease of activeOwnerLeases) {
+        latestLease = lease;
+      }
+      latestLease?.reconnect();
     };
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1777,21 +2329,21 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
       eventName: string,
       handler: (...args: any[]) => void,
     ): (() => void) => {
-      const listener: {
-        event: string;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        handler: (...args: any[]) => void;
-        unsubscribe?: () => void;
-      } = { event: eventName, handler };
-
-      const conn = core.getConnection();
+      const listener: EventListenerRecord = { event: eventName, handler };
+      // F8: Read non-reactive raw mirror so calling onEvent inside an $effect
+      // never subscribes that effect to reactive connection churn.
+      const conn = core.getConnectionRaw();
       if (conn) {
-        listener.unsubscribe = conn.on(eventName, handler);
+        listener.unsubscribe = bindEventOnConn(conn, eventName, handler);
       }
       _eventListeners.add(listener);
 
+      let removed = false;
       return () => {
+        if (removed) return;
+        removed = true;
         if (listener.unsubscribe) listener.unsubscribe();
+        listener.unsubscribe = undefined;
         _eventListeners.delete(listener);
       };
     };
@@ -1805,12 +2357,8 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   function preConnect(actorOpts: any): PreConnectHandle {
-    // SSR-safe: no socket to open on the server. Return an inert handle so
-    // call sites can `await handle.dispose()` unconditionally.
-    if (!BROWSER) return { dispose: async () => {} };
+    if (!BROWSER || wrapperDisposed) return { dispose: async () => {} };
 
-    // `preConnect` is an explicit eager-connect request, so an inherited
-    // `enabled: false` must not turn it into a silent no-op.
     const handle = createReactiveActor({ ...actorOpts, enabled: true });
     const unmount = handle.mount();
     let disposed = false;
@@ -1825,14 +2373,131 @@ export function createRivetKitWithClient<Registry extends AnyActorRegistry>(
     };
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  // -------------------------------------------------------------------
+  // wakeParked & terminal dispose (F20, F23, §3.4)
+  // -------------------------------------------------------------------
+
+  function wakeParked(): void {
+    if (!BROWSER || wrapperDisposed) return;
+    framework.wakeParked();
+  }
+
+  function dispose(disposeOpts: DisposeRivetKitOptions = {}): Promise<void> {
+    if (disposePromise) return disposePromise;
+    wrapperDisposed = true;
+
+    const shouldDisposeClient = disposeOpts.disposeClient ?? ownsClient;
+    const timeoutMs =
+      typeof disposeOpts.timeoutMs === "number" &&
+      Number.isFinite(disposeOpts.timeoutMs) &&
+      disposeOpts.timeoutMs >= 0
+        ? disposeOpts.timeoutMs
+        : 2_000;
+
+    // Memoize BEFORE releasing leases so re-entrant dispose() calls return
+    // the exact same promise.
+    let resolveDispose!: () => void;
+    disposePromise = new Promise<void>((resolve) => {
+      resolveDispose = resolve;
+    });
+
+    _warming.clear();
+
+    // Settle all pre-mount and post-mount whenConnected() waiters immediately.
+    const waiters = [...retirementWaiters];
+    retirementWaiters.clear();
+    for (const retire of waiters) {
+      try {
+        retire();
+      } catch {
+        // Never allow one waiter cleanup to block wrapper teardown.
+      }
+    }
+
+    // Release all active leases synchronously.
+    const leases = [...activeLeases];
+    activeLeases.clear();
+    for (const releaseLease of leases) {
+      try {
+        releaseLease();
+      } catch {
+        // Never allow one lease cleanup to block wrapper teardown.
+      }
+    }
+
+    const initialDisposals = framework.dispose();
+    const teardownTasks: Promise<void>[] = [...initialDisposals];
+
+    if (
+      shouldDisposeClient &&
+      typeof (client as { dispose?: () => unknown })?.dispose === "function"
+    ) {
+      const clientClose = Promise.resolve()
+        .then(() => (client as { dispose: () => unknown }).dispose())
+        .then(
+          () => undefined,
+          () => undefined,
+        );
+      teardownTasks.push(clientClose);
+    }
+
+    if (teardownTasks.length === 0) {
+      resolveDispose();
+      return disposePromise;
+    }
+
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      timer = null;
+      if (!done) {
+        done = true;
+        resolveDispose();
+      }
+    }, timeoutMs);
+
+    const drainTeardown = async (): Promise<void> => {
+      await Promise.allSettled(teardownTasks);
+      while (!done) {
+        const more = framework.getPendingDisposals();
+        if (more.length === 0) break;
+        await Promise.allSettled(more);
+      }
+    };
+
+    void drainTeardown().then(
+      () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (!done) {
+          done = true;
+          resolveDispose();
+        }
+      },
+      () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (!done) {
+          done = true;
+          resolveDispose();
+        }
+      },
+    );
+
+    return disposePromise;
+  }
+
   return {
     useActor,
     createReactiveActor,
     warmUp,
-    // Deprecated alias retained for back-compat with pre-rename call sites.
     preloadActor: warmUp,
     preConnect,
+    wakeParked,
+    dispose,
     connectionInspector: inspector,
-  } as any;
+  } as unknown as RivetKit<Registry>;
 }

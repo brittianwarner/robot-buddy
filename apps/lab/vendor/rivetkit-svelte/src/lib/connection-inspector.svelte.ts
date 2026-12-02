@@ -72,11 +72,18 @@ export interface ConnectionInspector {
   unregister(ownerId: string): void;
 }
 
-/** Normalize a Rivet actor key to a string array without allocating on arrays. */
+/** Normalize a Rivet actor key to a string array without allocating when all elements are strings. */
 export function normalizeActorKey(
   key: string | string[] | undefined,
 ): string[] {
-  if (Array.isArray(key)) return key.map(String);
+  if (Array.isArray(key)) {
+    for (let i = 0; i < key.length; i++) {
+      if (typeof key[i] !== "string") {
+        return key.map(String);
+      }
+    }
+    return key;
+  }
   if (key == null || key === "") return [];
   return [String(key)];
 }
@@ -109,7 +116,6 @@ function copySample(
   };
 }
 
-type OwnerRecord = { hash: string };
 type HashBucket = {
   owners: Set<string>;
   sample: ConnectionInspectorSample;
@@ -123,7 +129,7 @@ type HashBucket = {
  * `null` so applyState stays a no-op.
  */
 export function createConnectionInspector(): ConnectionInspector {
-  const owners = new Map<string, OwnerRecord>();
+  const owners = new Map<string, string>();
   const byHash = new Map<string, HashBucket>();
   let _revision = 0;
   // Svelte's documented bridge for externally-mutated state
@@ -163,48 +169,62 @@ export function createConnectionInspector(): ConnectionInspector {
 
     const key = normalizeActorKey(entry.key);
     const hash = entry.hash || fallbackInspectorHash(name, key);
-    // Copy only the public fields so a caller cannot stash params/tokens.
-    const next: ConnectionInspectorSample = {
-      name,
-      key,
-      hash,
-      connStatus: entry.connStatus,
-      hasConnection: Boolean(entry.hasConnection),
-    };
+    const connStatus = entry.connStatus;
+    const hasConnection = Boolean(entry.hasConnection);
 
-    const prev = owners.get(ownerId);
-    if (prev && prev.hash !== hash) {
-      dropOwnerFromHash(prev.hash, ownerId);
+    const prevHash = owners.get(ownerId);
+    if (prevHash !== undefined && prevHash !== hash) {
+      dropOwnerFromHash(prevHash, ownerId);
     }
 
     let bucket = byHash.get(hash);
     if (!bucket) {
-      bucket = { owners: new Set(), sample: next };
+      // Copy only the public fields so a caller cannot stash params/tokens.
+      bucket = {
+        owners: new Set([ownerId]),
+        sample: {
+          name,
+          key: key.slice(),
+          hash,
+          connStatus,
+          hasConnection,
+        },
+      };
       byHash.set(hash, bucket);
     } else {
+      const sample = bucket.sample;
       const same =
-        bucket.sample.name === next.name &&
-        bucket.sample.connStatus === next.connStatus &&
-        bucket.sample.hasConnection === next.hasConnection &&
-        bucket.sample.hash === next.hash &&
-        keysEqual(bucket.sample.key, next.key);
+        sample.name === name &&
+        sample.connStatus === connStatus &&
+        sample.hasConnection === hasConnection &&
+        sample.hash === hash &&
+        keysEqual(sample.key, key);
       if (same && bucket.owners.has(ownerId)) {
-        owners.set(ownerId, { hash });
         return;
       }
-      bucket.sample = next;
+      if (!same) {
+        bucket.sample = {
+          name,
+          key: key.slice(),
+          hash,
+          connStatus,
+          hasConnection,
+        };
+      }
+      bucket.owners.add(ownerId);
     }
 
-    bucket.owners.add(ownerId);
-    owners.set(ownerId, { hash });
+    if (prevHash !== hash) {
+      owners.set(ownerId, hash);
+    }
     bump();
   }
 
   function unregister(ownerId: string): void {
-    const prev = owners.get(ownerId);
-    if (!prev) return;
+    const prevHash = owners.get(ownerId);
+    if (prevHash === undefined) return;
     owners.delete(ownerId);
-    dropOwnerFromHash(prev.hash, ownerId);
+    dropOwnerFromHash(prevHash, ownerId);
     bump();
   }
 
@@ -225,6 +245,7 @@ export function createConnectionInspector(): ConnectionInspector {
       return [...byHash.values()].map((bucket) => copySample(bucket.sample));
     },
     connectedCount() {
+      subscribe();
       let n = 0;
       for (const bucket of byHash.values()) {
         if (bucket.sample.connStatus === "connected") n++;
