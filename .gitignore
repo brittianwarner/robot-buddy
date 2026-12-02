@@ -8,3 +8,6 @@ secrets/
 *.key
 *.identity.json
 /data/
+
+apps/lab/node_modules
+.DS_Store

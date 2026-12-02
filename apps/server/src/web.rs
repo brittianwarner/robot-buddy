@@ -170,8 +170,8 @@ pub fn page(body: &str) -> Response {
     Html(format!(
         "<!doctype html><html><head>\
          <meta name=viewport content='width=device-width,initial-scale=1'>\
-         <title>Robot Buddy</title></head>\
-         <body><main><h1>Robot Buddy</h1>{body}</main></body></html>"
+         <title>Pip</title></head>\
+         <body><main><h1>Pip</h1>{body}</main></body></html>"
     ))
     .into_response()
 }

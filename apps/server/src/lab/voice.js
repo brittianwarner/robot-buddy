@@ -1,27 +1,71 @@
 "use strict";
 // Same PCM contract as the Linux player: one turn, bounded buffering, explicit cancellation.
+// Works both standalone (tests/early-player.mjs) and bound to the Svelte 5 Virtual Pip app.
 window.BuddyVoice = (() => {
   let context = null,
+    analyser = null,
+    analyserBuf = null,
     controller = null,
     generation = 0,
     nextTime = 0,
     busy = false,
-    enabled = false;
+    enabled = false,
+    domBound = false;
   const sources = new Set(),
     watched = new Set(),
     played = new Set();
   let currentTurn = null;
+
+  let hooks = {
+    getCsrf: () => (typeof csrf !== "undefined" ? csrf : window.__BUDDY_CSRF || ""),
+    getActive: () => (typeof active !== "undefined" ? active : window.__BUDDY_ACTIVE || null),
+    getTurns: () => (typeof turns !== "undefined" ? turns : window.__BUDDY_TURNS || new Map()),
+    controls: () => (typeof controls === "function" ? controls() : window.__BUDDY_CONTROLS?.()),
+    activity: (m) => (typeof activity === "function" ? activity(m) : window.__BUDDY_ACTIVITY?.(m)),
+    notice: (m) => (typeof notice === "function" ? notice(m) : window.__BUDDY_NOTICE?.(m)),
+    call: (t, c) => (typeof call === "function" ? call(t, c) : window.__BUDDY_CALL?.(t, c)),
+    poll: () => (typeof poll === "function" ? poll() : window.__BUDDY_POLL?.()),
+    onSpeaking: (speaking, text) => window.__BUDDY_SPEAKING?.(speaking, text),
+  };
+
   const el = (id) => document.getElementById(id);
+
   function status(text) {
-    el("voice-status").textContent = text;
-    document.querySelector(".face").dataset.speaking = String(busy);
-    el("face-status").textContent = busy ? text : "I'm here.";
-    controls();
+    const voiceStatus = el("voice-status");
+    if (voiceStatus) voiceStatus.textContent = text;
+    const face = document.querySelector(".face");
+    if (face) face.dataset.speaking = String(busy);
+    const faceStatus = el("face-status");
+    if (faceStatus) faceStatus.textContent = busy ? text : "I'm here.";
+    hooks.onSpeaking?.(busy, text);
+    hooks.controls?.();
   }
+
   async function prepare() {
-    context ||= new AudioContext();
+    if (!context) {
+      context = new AudioContext();
+      if (typeof context.createAnalyser === "function") {
+        analyser = context.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.6;
+        analyser.connect(context.destination);
+        analyserBuf = new Uint8Array(analyser.fftSize);
+      }
+    }
     await context.resume();
   }
+
+  function audioLevel() {
+    if (!busy || !analyser || !analyserBuf) return 0;
+    analyser.getByteTimeDomainData(analyserBuf);
+    let sum = 0;
+    for (let i = 0; i < analyserBuf.length; i++) {
+      const v = (analyserBuf[i] - 128) / 128;
+      sum += v * v;
+    }
+    return Math.min(1, Math.sqrt(sum / analyserBuf.length) * 3.2);
+  }
+
   function stop() {
     currentTurn = null;
     watched.clear();
@@ -36,13 +80,18 @@ window.BuddyVoice = (() => {
     sources.clear();
     busy = false;
     nextTime = 0;
-    el("audio-buffer").textContent = "0 ms";
+    const buf = el("audio-buffer");
+    if (buf) buf.textContent = "0 ms";
     status("Voice stopped");
   }
+
   async function speak(turnId, stream = false) {
     stop();
-    el("first-audio").textContent = "—";
-    delete el("first-audio").dataset.beforeCompletion;
+    const firstAudioEl = el("first-audio");
+    if (firstAudioEl) {
+      firstAudioEl.textContent = "—";
+      delete firstAudioEl.dataset.beforeCompletion;
+    }
     currentTurn = turnId;
     const mine = generation;
     const started = performance.now();
@@ -56,7 +105,10 @@ window.BuddyVoice = (() => {
       const response = await fetch("/lab/api/speech", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "content-type": "application/json", "x-buddy-csrf": csrf },
+        headers: {
+          "content-type": "application/json",
+          "x-buddy-csrf": hooks.getCsrf(),
+        },
         body: JSON.stringify({ turn_id: turnId, stream }),
         signal: abort.signal,
       });
@@ -77,8 +129,9 @@ window.BuddyVoice = (() => {
         ![1, 2].includes(channels)
       )
         throw new Error("Unsupported audio format.");
-      el("audio-format").textContent =
-        `PCM 16-bit · ${rate / 1000} kHz · ${channels === 1 ? "mono" : "stereo"}`;
+      const fmtEl = el("audio-format");
+      if (fmtEl)
+        fmtEl.textContent = `PCM 16-bit · ${rate / 1000} kHz · ${channels === 1 ? "mono" : "stereo"}`;
       const reader = response.body.getReader();
       let remainder = new Uint8Array(0),
         total = 0,
@@ -96,7 +149,7 @@ window.BuddyVoice = (() => {
         const frameBytes = channels * 2,
           usable = data.length - (data.length % frameBytes);
         remainder = data.slice(usable);
-        for (let offset = 0; offset < usable;) {
+        for (let offset = 0; offset < usable; ) {
           while (nextTime - context.currentTime > 0.5) {
             if (mine !== generation) return;
             await new Promise((r) => setTimeout(r, 20));
@@ -116,7 +169,7 @@ window.BuddyVoice = (() => {
           }
           const source = context.createBufferSource();
           source.buffer = buffer;
-          source.connect(context.destination);
+          source.connect(analyser || context.destination);
           sources.add(source);
           source.onended = () => {
             sources.delete(source);
@@ -128,19 +181,22 @@ window.BuddyVoice = (() => {
           offset += frames * frameBytes;
           if (first) {
             first = false;
-            el("first-audio").dataset.beforeCompletion = String(
-              active === turnId,
-            );
-            if (active === turnId)
-              activity("Speech began before the reply finished generating");
-            el("first-audio").textContent =
-              ((performance.now() - started) / 1000).toFixed(2) + " s";
+            const isBefore = hooks.getActive() === turnId;
+            if (firstAudioEl) {
+              firstAudioEl.dataset.beforeCompletion = String(isBefore);
+              firstAudioEl.textContent =
+                ((performance.now() - started) / 1000).toFixed(2) + " s";
+            }
+            if (isBefore)
+              hooks.activity?.("Speech began before the reply finished generating");
             status("Speaking…");
-            activity("Voice playback started · " + turnId.slice(0, 8));
+            hooks.activity?.("Voice playback started · " + turnId.slice(0, 8));
           }
-          el("audio-buffer").textContent =
-            Math.max(0, (nextTime - context.currentTime) * 1000).toFixed(0) +
-            " ms";
+          const bufEl = el("audio-buffer");
+          if (bufEl)
+            bufEl.textContent =
+              Math.max(0, (nextTime - context.currentTime) * 1000).toFixed(0) +
+              " ms";
         }
       }
       if (remainder.length || first)
@@ -150,20 +206,22 @@ window.BuddyVoice = (() => {
       if (mine === generation) {
         busy = false;
         controller = null;
-        el("audio-buffer").textContent = "0 ms";
+        const bufEl = el("audio-buffer");
+        if (bufEl) bufEl.textContent = "0 ms";
         status("Voice ready");
-        activity("Speech finished");
+        hooks.activity?.("Speech finished");
       }
     } catch (e) {
       if (mine === generation) {
         stop();
         if (e.name !== "AbortError") {
           status("Voice error");
-          notice(e.message);
+          hooks.notice?.(e.message);
         }
       }
     }
   }
+
   function complete(id) {
     if (enabled && watched.has(id) && !played.has(id)) {
       played.add(id);
@@ -172,42 +230,62 @@ window.BuddyVoice = (() => {
       speak(id, true);
     }
   }
-  el("voice-enabled").onchange = async (e) => {
-    enabled = e.target.checked;
-    if (enabled) {
-      try {
-        await prepare();
-        status("Voice enabled for new replies");
-      } catch {
-        enabled = false;
-        e.target.checked = false;
-        notice("Audio permission was not granted.");
+
+  function bindDom() {
+    const enabledEl = el("voice-enabled");
+    const stopEl = el("voice-stop");
+    const replayEl = el("voice-replay");
+    if (!enabledEl || !stopEl || !replayEl) return;
+    if (domBound && enabledEl.dataset.voiceBound === "1") return;
+    domBound = true;
+    enabledEl.dataset.voiceBound = "1";
+
+    enabledEl.onchange = async (e) => {
+      enabled = e.target.checked;
+      if (enabled) {
+        try {
+          await prepare();
+          status("Voice enabled for new replies");
+        } catch {
+          enabled = false;
+          e.target.checked = false;
+          hooks.notice?.("Audio permission was not granted.");
+        }
+      } else stop();
+    };
+    stopEl.onclick = async () => {
+      stop();
+      const activeTurn = hooks.getActive();
+      if (activeTurn) {
+        try {
+          await hooks.call?.("conversation", { type: "cancel", turn_id: activeTurn });
+          await hooks.poll?.();
+        } catch (e) {
+          hooks.notice?.(e.message);
+        }
       }
-    } else stop();
-  };
-  el("voice-stop").onclick = async () => {
-    stop();
-    if (active) {
-      try {
-        await call("conversation", { type: "cancel", turn_id: active });
-        await poll();
-      } catch (e) {
-        notice(e.message);
-      }
-    }
-  };
-  el("voice-replay").onclick = async () => {
-    const turn = [...turns.values()]
-      .filter((t) => t.status === "completed" && t.answer)
-      .sort((a, b) => b.id.localeCompare(a.id))[0];
-    if (!turn) return notice("Send a message first.");
-    await prepare();
-    speak(turn.id);
-  };
+    };
+    replayEl.onclick = async () => {
+      const turnMap = hooks.getTurns();
+      const turn = [...turnMap.values()]
+        .filter((t) => t.status === "completed" && t.answer)
+        .sort((a, b) => b.id.localeCompare(a.id))[0];
+      if (!turn) return hooks.notice?.("Send a message first.");
+      await prepare();
+      speak(turn.id);
+    };
+  }
+
+  bindDom();
+
   return {
     prepare,
     stop,
     complete,
+    bind: (customHooks = {}) => {
+      hooks = { ...hooks, ...customHooks };
+      bindDom();
+    },
     cancel: (id) => {
       if (currentTurn === id) stop();
     },
@@ -224,10 +302,16 @@ window.BuddyVoice = (() => {
     get enabled() {
       return enabled;
     },
+    get level() {
+      return audioLevel();
+    },
     configure: (model) => {
-      el("speech-model").textContent = model || "Speech not configured";
-      el("voice-enabled").disabled = !model;
-      el("voice-replay").disabled = !model;
+      const mEl = el("speech-model");
+      if (mEl) mEl.textContent = model || "Speech not configured";
+      const enEl = el("voice-enabled");
+      if (enEl) enEl.disabled = !model;
+      const repEl = el("voice-replay");
+      if (repEl) repEl.disabled = !model;
     },
   };
 })();

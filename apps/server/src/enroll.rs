@@ -145,3 +145,77 @@ async fn provision_bot(
         expires: auth::now() + 900,
     })
 }
+
+/// Provisions an isolated ephemeral Virtual Pip bot for a shareable demo session.
+/// No physical device certificate or issuer private key is required.
+pub async fn provision_demo_bot(app: &App, demo_id: &str) -> Result<Bundle> {
+    let bot = format!("demo-{demo_id}");
+    let handle = app.client.get_or_create_typed::<Bot>(
+        "bot",
+        [bot.clone()],
+        GetOrCreateOptions {
+            params: Some(json!({"session": app.session(&bot, "admin")?})),
+            ..Default::default()
+        },
+    )?;
+    handle
+        .send(Call {
+            session: app.session(&bot, "admin")?,
+            command: Command::Enroll {
+                device_id: bot.clone(),
+                public_key: bot.clone(),
+            },
+        })
+        .await?;
+    let actor_id = handle.inner().resolve().await?;
+    let internal_session = app.session(&bot, "admin")?;
+    let options = || GetOrCreateOptions {
+        params: Some(json!({"session": internal_session})),
+        ..Default::default()
+    };
+    let conversation = app
+        .client
+        .get_or_create_typed::<robot_buddy::conversation::Conversation>(
+            "conversation",
+            [bot.clone()],
+            options(),
+        )?;
+    let memory = app
+        .client
+        .get_or_create_typed::<robot_buddy::memory::Memory>("memory", [bot.clone()], options())?;
+    let conversation_actor_id = conversation.inner().resolve().await?;
+    let memory_actor_id = memory.inner().resolve().await?;
+
+    let grant = |id: &str| {
+        json!({
+            "resource": "actor_gateway",
+            "target": {"id": id},
+            "operations": ["read"],
+        })
+    };
+    let token: Value = app
+        .http
+        .post(format!("{}/auth/tokens", app.engine.trim_end_matches('/')))
+        .bearer_auth(app.admin.expose())
+        .json(&json!({
+            "namespace": app.namespace,
+            "duration": 900,
+            "grants": [grant(&actor_id), grant(&conversation_actor_id), grant(&memory_actor_id)],
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(Bundle {
+        bot_id: bot.clone(),
+        actor_id,
+        conversation_actor_id,
+        memory_actor_id,
+        endpoint: app.public_engine.clone(),
+        namespace: app.namespace.clone(),
+        gateway_token: token["token"].as_str().context("token missing")?.into(),
+        session: app.session(&bot, "device")?,
+        expires: auth::now() + 900,
+    })
+}

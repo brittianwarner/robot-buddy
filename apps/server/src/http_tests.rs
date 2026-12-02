@@ -32,6 +32,8 @@ fn app_with(oidc: bool, lab: bool, engine: &str) -> Arc<App> {
         namespace: "default".into(),
         oidc: oidc.then(|| oidc::tests::provider(String::new(), oidc::JwksCache::default())),
         lab_token: lab.then(|| Secret::new(LAB_TOKEN.into())),
+        demo_invite: None,
+        demo_max_turns: 25,
         speech: None,
         limiter: limit::RateLimiter::new(Vec::new()),
         logins: claim::Logins::default(),
